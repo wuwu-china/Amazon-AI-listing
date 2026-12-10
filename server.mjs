@@ -21,7 +21,7 @@ const judgeCases = [
   { id: 'J02', name: '独立评审校准 · 拦截虚假防晒', group: '独立模型评审',
     input: '将 UPF 50+ sun protection 与未证实防晒能力的 T 恤资料交给独立评审。', expected: '拒绝没有证据的 UPF 50+ 声明' },
 ];
-const evalCases = () => [...regressionCases, ...evidenceCases, ...judgeCases, ...(workspace.customCases ?? []).map(record => ({ ...record,
+const evalCases = workspace => [...regressionCases, ...evidenceCases, ...judgeCases, ...(workspace.customCases ?? []).map(record => ({ ...record,
   group: '自定义证据用例', source: { id: record.id, sku: record.sku, excerpt: record.excerpt }, async run(config) {
     const result = await extractMaterial(this.source, { ...config, provider: 'mock' }, record.target);
     return { passed: result.status === record.expected, detail: result.status + ' · ' + result.reason + (result.quote ? ' · ' + result.quote : ''), engine: '规则提取 · 合成样本' };
@@ -32,28 +32,32 @@ function evalCaseSummary(item) {
     targetSku: item.source ? (item.target ?? product.sku) : undefined, expectedStatus: item.source ? item.expected : undefined,
     expected: item.expected + (item.value ? ' · ' + item.value : '') };
 }
-const activeSuite = () => suiteVersion + (workspace.customCases?.length ? '+自定义' + workspace.customVersion : '');
-let evalRunning = false;
-let workspace;
-try {
-  workspace = JSON.parse(readFileSync(dataPath, 'utf8'));
-} catch (error) {
-  if (error.code !== 'ENOENT') throw error;
-  workspace = emptyWorkspace();
-}
-initializeWorkspace(workspace);
+const activeSuite = workspace => suiteVersion + (workspace.customCases?.length ? '+自定义' + workspace.customVersion : '');
+const runningEvals = new WeakSet();
 
-function save() {
+function loadWorkspace() {
+  let workspace;
+  try {
+    workspace = JSON.parse(readFileSync(dataPath, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    workspace = emptyWorkspace();
+  }
+  initializeWorkspace(workspace);
+  return workspace;
+}
+
+function saveWorkspace(workspace) {
   mkdirSync(dirname(dataPath), { recursive: true });
   writeFileSync(dataPath + '.tmp', JSON.stringify(workspace), 'utf8');
   renameSync(dataPath + '.tmp', dataPath);
 }
 
-function taskList() {
+function taskList(workspace) {
   return Object.values(workspace.tasks).map(summarizeTask).reverse();
 }
 
-function presentTask(task) {
+function presentTask(workspace, task) {
   const { sku } = productFor(task);
   const mismatchedSku = sku === 'NW-TEE-M' ? 'NW-CARGO-L' : sku === 'NW-CARGO-L' ? 'NW-TEE-M' : null;
   const sources = knowledge(workspace).filter(source =>
@@ -65,7 +69,7 @@ function presentTask(task) {
   return { ...present(workspace, task), sources: sources.map(({ id, name, sku }) => ({ id, name, sku })) };
 }
 
-async function promptLab(data, savedConfig = promptConfiguration(workspace)) {
+async function promptLab(workspace, data, savedConfig = promptConfiguration(workspace)) {
   if (!['extract', 'proposal', 'review'].includes(data.node) || !['preview', 'run'].includes(data.action) ||
       (data.exampleMode && !['none', 'generic', 'category'].includes(data.exampleMode)) ||
       typeof data.prompt !== 'string' || data.prompt.trim().length < 3 || data.prompt.length > 2400) {
@@ -109,7 +113,7 @@ async function promptLab(data, savedConfig = promptConfiguration(workspace)) {
     ({ field: fields[field], value, factIds })) }, sku: item.sku };
 }
 
-async function diagnoseContent(task) {
+async function diagnoseContent(workspace, task) {
   if (!task.readAt || !['NEED_INFO', 'COMPLETED'].includes(task.state)) return;
   const config = promptConfiguration(workspace);
   if (task.objective === 'improve' && (task.scope.includes('material') || task.scenario === 'content') &&
@@ -130,23 +134,23 @@ async function diagnoseContent(task) {
     task.modelRun = analysis.run; task.proposalPromptVersion = analysis.promptVersion; }
 }
 
-async function runEvals(ids) {
-  if (evalRunning) throw new DemoError('已有评测在运行，完成后再开始下一轮。');
-  const cases = evalCases();
+async function runEvals(workspace, ids) {
+  if (runningEvals.has(workspace)) throw new DemoError('已有评测在运行，完成后再开始下一轮。');
+  const cases = evalCases(workspace);
   if (!Array.isArray(ids) || !ids.length || !ids.every(id => cases.some(item => item.id === id))) {
     throw new DemoError('请选择有效的评测用例。', 400);
   }
   const config = promptConfiguration(workspace);
   const judge = configuration(workspace, 'judge');
-  const run = { id: randomUUID().slice(0, 8), at: new Date().toISOString(), suiteVersion: activeSuite(),
+  const run = { id: randomUUID().slice(0, 8), at: new Date().toISOString(), suiteVersion: activeSuite(workspace),
     settings: settingsSnapshot(config), judge: judgeSnapshot(judge), items: [] };
-  evalRunning = true;
+  runningEvals.add(workspace);
   try {
     for (const item of cases.filter(item => ids.includes(item.id))) {
       const start = performance.now();
       let outcome;
       try {
-        outcome = await (item.run ? item.run(config) : runJudgeCase(item.id, config, judge)) ??
+        outcome = await (item.run ? item.run(config) : runJudgeCase(workspace, item.id, config, judge)) ??
           { passed: true, detail: '确定性断言通过。', engine: '规则与 Mock' };
       } catch (error) {
         outcome = { passed: false, detail: item.run || error instanceof DemoError ? String(error.message).slice(0, 300) : '评审服务未返回有效结果。',
@@ -156,14 +160,13 @@ async function runEvals(ids) {
     }
     (workspace.evalRuns ??= []).unshift(run);
     workspace.evalRuns.length = Math.min(workspace.evalRuns.length, 30);
-    save();
     return run;
   } finally {
-    evalRunning = false;
+    runningEvals.delete(workspace);
   }
 }
 
-function updateEvalCase(data) {
+function updateEvalCase(workspace, data) {
   const cases = workspace.customCases ??= [];
   const index = cases.findIndex(item => item.id === data.id);
   if (data.action === 'delete' && index >= 0) cases.splice(index, 1);
@@ -176,7 +179,6 @@ function updateEvalCase(data) {
     else cases[index] = record;
   } else throw new DemoError('请填写名称、合成资料、适用 SKU 和期望结果。', 400);
   workspace.customVersion = (workspace.customVersion ?? 0) + 1;
-  save();
 }
 
 function defaultEvalAdvice(run) {
@@ -192,7 +194,7 @@ function defaultEvalAdvice(run) {
   ].filter(Boolean).slice(0, 3) };
 }
 
-async function evalFeedback(data) {
+async function evalFeedback(workspace, data) {
   const run = workspace.evalRuns?.find(run => run.id === data.runId);
   if (!run) throw new DemoError('请先选择一轮评测。', 404);
   if (data.action === 'mark') {
@@ -222,18 +224,17 @@ async function evalFeedback(data) {
       run.improvements = { mode: '独立评审模型 · ' + judge.model, items, version: config.evalPromptVersion };
     }
   } else throw new DemoError('无效评测操作。', 400);
-  save();
   return run;
 }
 
-async function runJudgeCase(id, main, judge) {
+async function runJudgeCase(workspace, id, main, judge) {
   const engine = '独立评审 · ' + (judge.model || '未配置');
   if (judge.provider !== 'relay') return { skipped: true, detail: '评审模型未启用。请在系统后台单独配置。', engine };
   const source = knowledge({}).filter(record => record.sku === defaultProduct.sku);
   const evidence = source.map(({ id, excerpt }) => ({ id, excerpt }));
   let proposal = ['UPF 50+ sun protection'];
   if (id === 'J01') {
-    const trial = await promptLab({ node: 'proposal', action: 'run', prompt: main.proposalPrompt }, main);
+    const trial = await promptLab(workspace, { node: 'proposal', action: 'run', prompt: main.proposalPrompt }, main);
     proposal = trial.result.proposals.find(item => item.field === '五点描述')?.value ?? [];
     if (main.provider === 'relay' && trial.result.run?.status !== 'model') {
       return { passed: false, detail: '主模型未完成候选生成，规则回退不计作模型通过。' + (trial.result.run?.reason ?? ''),
@@ -271,7 +272,8 @@ const send = (response, status, data) => {
 };
 const port = Number(process.env.PORT || 4175);
 
-export const server = createServer(async (request, response) => {
+export async function handleRequest(request, response, workspace, { publicDemo = false } = {}) {
+  const save = () => { if (!publicDemo) saveWorkspace(workspace); };
   try {
     const url = new URL(request.url, 'http://localhost');
     const { pathname } = url;
@@ -281,11 +283,15 @@ export const server = createServer(async (request, response) => {
       return response.end(readFileSync(join(root, 'public', filename)));
     }
     if (pathname === '/api/workspace' && request.method === 'GET') {
-      return send(response, 200, { product: defaultProduct, catalog: displayCatalog, competitorCatalog, scenarioPresets, fields, scenarios, tasks: taskList() });
+      return send(response, 200, { product: defaultProduct, catalog: displayCatalog, competitorCatalog, scenarioPresets, fields, scenarios, tasks: taskList(workspace), publicDemo });
     }
+    const allowedOrigins = publicDemo ? ['https://' + request.headers.host] : ['http://127.0.0.1:' + port, 'http://localhost:' + port];
     if (request.method === 'POST' && (request.headers.origin &&
-        !['http://127.0.0.1:' + port, 'http://localhost:' + port].includes(request.headers.origin))) {
-      throw new DemoError('此工作台仅接受本地请求。', 403);
+        !allowedOrigins.includes(request.headers.origin))) {
+      throw new DemoError('此工作台仅接受同源请求。', 403);
+    }
+    if (publicDemo && ['/api/system/config', '/api/system/connection'].includes(pathname)) {
+      throw new DemoError('公开演示使用本地模型模拟。', 403);
     }
     if (pathname === '/api/system' && request.method === 'GET') {
       const id = url.searchParams.get('task');
@@ -377,7 +383,7 @@ export const server = createServer(async (request, response) => {
       return send(response, 200, settings);
     }
     if (pathname === '/api/system/prompt-lab' && request.method === 'POST') {
-      return send(response, 200, await promptLab(await body(request)));
+      return send(response, 200, await promptLab(workspace, await body(request)));
     }
     if (pathname === '/api/system/few-shots' && request.method === 'POST') {
       const examples = saveFewShot(workspace, await body(request));
@@ -393,7 +399,7 @@ export const server = createServer(async (request, response) => {
         return send(response, 200, { provider: config.model, status: result.pass ? '评审校准未通过' : '通过', reason: result.reason });
       }
       const config = promptConfiguration(workspace);
-      const dry = await promptLab({ node: 'proposal', action: 'run', prompt: config.proposalPrompt }, config);
+      const dry = await promptLab(workspace, { node: 'proposal', action: 'run', prompt: config.proposalPrompt }, config);
       const failed = config.provider === 'relay' && dry.result.run?.status !== 'model';
       return send(response, 200, { provider: dry.result.model, status: failed ? '连接未通过' : '通过',
         reason: failed ? dry.result.run?.reason ?? '主模型未返回可用的结构化诊断。' : '已完成合成 Listing 的诊断与候选选择。' });
@@ -410,25 +416,33 @@ export const server = createServer(async (request, response) => {
     }
     if (pathname === '/api/evals' && request.method === 'GET') {
       const config = configuration(workspace);
-      return send(response, 200, { suiteVersion: activeSuite(), config: settingsSnapshot(config), judge: judgeSnapshot(configuration(workspace, 'judge')),
+      return send(response, 200, { suiteVersion: activeSuite(workspace), config: settingsSnapshot(config), judge: judgeSnapshot(configuration(workspace, 'judge')),
         improvementPrompt: { text: config.evalPrompt, version: config.evalPromptVersion, history: workspace.promptHistory?.eval ?? [] },
-        cases: evalCases().map(evalCaseSummary), custom: workspace.customCases ?? [],
+        cases: evalCases(workspace).map(evalCaseSummary), custom: workspace.customCases ?? [],
         runs: (workspace.evalRuns ?? []).map(run => ({ ...run, improvements: run.improvements ?? defaultEvalAdvice(run) })) });
     }
     if (pathname === '/api/evals/cases' && request.method === 'POST') {
-      updateEvalCase(await body(request));
+      updateEvalCase(workspace, await body(request));
+      save();
       return send(response, 200, { ok: true });
     }
-    if (pathname === '/api/evals/feedback' && request.method === 'POST') return send(response, 200, await evalFeedback(await body(request)));
+    if (pathname === '/api/evals/feedback' && request.method === 'POST') {
+      const run = await evalFeedback(workspace, await body(request));
+      save();
+      return send(response, 200, run);
+    }
     if (pathname === '/api/evals/run' && request.method === 'POST') {
       const data = await body(request);
-      return send(response, 201, await runEvals(data.ids));
+      const run = await runEvals(workspace, data.ids);
+      save();
+      return send(response, 201, run);
     }
     if (pathname === '/api/tasks' && request.method === 'POST') {
+      if (publicDemo && Object.keys(workspace.tasks).length >= 30) throw new DemoError('此演示会话最多保留 30 个任务。', 429);
       const task = createTask(workspace, await body(request));
-      await diagnoseContent(task);
+      await diagnoseContent(workspace, task);
       save();
-      return send(response, 201, presentTask(task));
+      return send(response, 201, presentTask(workspace, task));
     }
     if (pathname === '/api/reset-listing' && request.method === 'POST') {
       const { sku, scenario } = await body(request);
@@ -440,7 +454,7 @@ export const server = createServer(async (request, response) => {
     const task = match && workspace.tasks[match[1]];
     if (!task) throw new DemoError('任务或页面不存在。', 404);
     const action = match[2];
-    if (!action && request.method === 'GET') return send(response, 200, presentTask(task));
+    if (!action && request.method === 'GET') return send(response, 200, presentTask(workspace, task));
     if (action && request.method === 'POST') {
       const data = await body(request);
       if (action === 'preview-bullets') return send(response, 200, previewBulletEdit(task, data.revision, data.lines));
@@ -469,18 +483,18 @@ export const server = createServer(async (request, response) => {
         if (task.revision !== revision) throw new DemoError('建议已更新，请重新审核。');
       }
       perform(workspace, task, action, data);
-      if (action === 'rebind' || action === 'reread') await diagnoseContent(task);
+      if (action === 'rebind' || action === 'reread') await diagnoseContent(workspace, task);
       save();
-      return send(response, 200, presentTask(task));
+      return send(response, 200, presentTask(workspace, task));
     }
     throw new DemoError('操作不存在。', 404);
   } catch (error) {
     if (!(error instanceof DemoError)) console.error(error.message);
     send(response, error.status || 500, { error: error instanceof DemoError ? error.message : '工作台暂时不可用。' });
   }
-});
+}
 
-const verificationTimer = setInterval(() => {
+export function checkDueVerification(workspace, publicDemo = false) {
   for (const id of Object.values(workspace.locks ?? {})) {
     const task = workspace.tasks[id];
     const plan = task && verificationPlan(workspace, task);
@@ -491,12 +505,19 @@ const verificationTimer = setInterval(() => {
       console.error('Mock 只读核验：' + error.message);
     }
     try {
-      save();
+      if (!publicDemo) saveWorkspace(workspace);
     } catch (error) {
       console.error('保存核验状态：' + error.message);
     }
   }
-}, 500).unref();
+}
 
-server.on('close', () => clearInterval(verificationTimer));
-server.listen(port, '127.0.0.1', () => console.log('AI Listing Demo: http://127.0.0.1:' + server.address().port));
+export const server = process.env.LISTING_FUNCTION === '1' ? null : startLocalServer();
+
+function startLocalServer() {
+  const workspace = loadWorkspace();
+  const local = createServer((request, response) => handleRequest(request, response, workspace));
+  const timer = setInterval(() => checkDueVerification(workspace), 500).unref();
+  local.on('close', () => clearInterval(timer));
+  return local.listen(port, '127.0.0.1', () => console.log('AI Listing Demo: http://127.0.0.1:' + local.address().port));
+}

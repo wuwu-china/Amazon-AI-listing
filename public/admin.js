@@ -97,6 +97,7 @@ function workflowMarkup() {
 }
 
 function modelMarkup() {
+  if (workspace.publicDemo) return panel('模型设置', '公开演示用本地模拟运行诊断与复核。', '');
   const isJudge = modelRole === 'judge';
   const config = isJudge ? systemData.judge : systemData.config;
   const draft = configDraft ?? config;

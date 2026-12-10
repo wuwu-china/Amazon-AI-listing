@@ -163,7 +163,7 @@ function presetMarkup() {
 function createMarkup() {
   const references = workspace.competitorCatalog.filter(item => item.type === selectedProduct().type);
   return '<div class="create-grid">' + heading('诊断 Listing', '诊断自家商品，或对照同类竞品找出改进机会。') + caseCard() +
-    panel('任务设置', '', '<form id="task-form" class="form">' +
+    panel('任务设置', workspace.publicDemo ? '公开演示使用合成商品，任务随本次会话临时保留。' : '', '<form id="task-form" class="form">' +
     '<fieldset><legend>分析方式</legend><div class="choices">' +
     [['own', '诊断自有 Listing'], ['compare', '分析竞品并对比']].map(([id, label]) => '<label class="option"><input type="radio" name="analysisMode" value="' +
       id + '"' + ((draft.analysisMode ?? 'own') === id ? ' checked' : '') + '>' + label + '</label>').join('') + '</div></fieldset>' +
@@ -1129,11 +1129,16 @@ async function restore() {
     referenceCategory = query.get('category') === '箱包' ? '箱包' : '服装';
   }
   const id = query.get('task');
-  task = id ? await request('/tasks/' + id) : null;
+  const expiredDemo = workspace.publicDemo && id && !workspace.tasks.some(item => item.id === id);
+  task = id && !expiredDemo ? await request('/tasks/' + id) : null;
   activeIssue = task?.issueProgress.some(issue => issue.id === query.get('issue')) ? query.get('issue') : '';
   const value = query.get('step');
   step = task ? (task.bound && task.objective === 'improve' && /^[0-3]$/.test(value) ? Number(value) : defaultStep(task)) : null;
   if (surface !== 'seller') await loadAdmin(surface);
+  if (expiredDemo) {
+    editUrl(true);
+    displayNotice('演示会话已更新，可以重新创建任务。');
+  }
   render();
 }
 
