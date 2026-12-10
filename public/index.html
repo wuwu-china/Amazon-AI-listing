@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Listing 诊断与补全助手</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#content">跳转到任务内容</a>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true"><span></span><span></span><span></span></span>
+      <div><strong>Listing 工作台</strong><span>AI 诊断与补全</span></div>
+    </div>
+    <nav class="mode-switch" aria-label="主要工作界面">
+      <button type="button" data-action="surface" data-id="seller" aria-current="page">运营工作台</button>
+      <button type="button" data-action="surface" data-id="system">系统后台</button>
+      <button type="button" data-action="surface" data-id="evals">Evals 评测</button>
+    </nav>
+    <div class="top-meta"><span class="environment"><i></i>Amazon Mock</span><span class="version">Demo v0.2</span></div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="任务与步骤">
+      <div id="navigation"></div>
+    </aside>
+    <main id="content" tabindex="-1" aria-busy="true">
+      <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
+      <div id="view"><section class="panel loading"><h1>正在读取工作台</h1><p>正在加载演示商品与任务记录。</p></section></div>
+    </main>
+  </div>
+  <dialog id="node-dialog" aria-labelledby="node-dialog-title"></dialog>
+</body>
+</html>
