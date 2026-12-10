@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { availableChoices, configurePolicy, createTask, emptyWorkspace, grounded, lockFor, manageTool, perform,
+import { availableChoices, configurePolicy, createTask, emptyWorkspace, grounded, lockFor, manageTool, perform, previewBulletEdit, summarizeTask, verificationPlan,
   present, product, resetListing, toolRegistry, validateListing, verify } from './demo.mjs';
 import { extractMaterial, knowledge } from './system.mjs';
 
-export const suiteVersion = 'listing-demo-9';
+export const suiteVersion = 'listing-demo-13';
 export const regressionCases = [];
 const regressionExamples = {
   D01: ['用演示 ASIN 启动仅诊断，再用错误标识创建另一任务。', 'ASIN 绑定到对应 SKU，诊断完成且无提案；错误标识待重新绑定。'],
@@ -26,7 +26,7 @@ const regressionExamples = {
   D18: ['用服装和箱包两个 SKU 创建任务，分别读取规则并检查提交锁。', '应用各自类目规则，单个 SKU 的锁不影响另一 SKU。'],
   D19: ['读取同类参考 Listing，检查诊断观察与自家提案引用的证据。', '可借鉴竞品表达；自家提案只引用自家商品事实。'],
   D20: ['查看原始 Listing、待审提案、已确认范围和实际回读的评分。', '同口径评分随对应数据变化，待审分与回读实际分分别计算。'],
-  D21: ['编辑服装五点，先提交缺证改稿，再提交逐条有依据的改稿。', '拦截缺证改稿；保存有效改稿时只撤销五点确认。'],
+  D21: ['在服装案例逐条改稿，再用成衣实测替换一条并保留四条原句。', '拦截缺证或篡改尺寸的文案；有据改稿只撤销五点确认，回读保留原句。'],
   D22: ['暂停 Mock Amazon 写入，尝试发送、预检和未决结果回读。', '发送被拦截，预检和未决结果回读仍可执行。'],
   D23: ['新增、编辑、换绑及恢复工具，再通过实际流程读取 Listing。', '流程使用当前绑定的配置版本，可恢复到旧版本。'],
   D24: ['加入自定义风险词，把后台自动核验上限设为 0。', '诊断命中自定义风险词；后台不自动读，人工仍可核验。'],
@@ -254,6 +254,16 @@ test('正常全链路需完成回读才记成功', () => {
   assert.equal(task.state, 'COMPLETED');
   assert.ok(task.operation.rows.every(row => row.result === 'VERIFIED_MATCH'));
   assert.equal(task.listing.material, 'Polycarbonate');
+  const accepted = setup('content', emptyWorkspace(), { scope: ['item_name', 'bullet_point'] });
+  execute(accepted);
+  assert.equal(verificationPlan(accepted.workspace, accepted.task).remaining, 3);
+  assert.notEqual(accepted.task.state, 'COMPLETED');
+  const attempts = accepted.task.operation.attempts.length;
+  verify(accepted.workspace, accepted.task, true);
+  assert.equal(accepted.task.operation.attempts.length, attempts);
+  assert.equal(accepted.task.operation.acceptedChecks, 1);
+  assert.equal(verificationPlan(accepted.workspace, accepted.task), null);
+  assert.equal(summarizeTask(accepted.task).queue, 'done');
 });
 
 test('部分成功保留，重审剩余字段不重发成功字段', () => {
@@ -359,6 +369,18 @@ test('同类竞品只提供对标观察，补全候选只引用自家事实', ()
   assert.ok(task.proposals.every(p => grounded(task, p)));
   assert.doesNotMatch(JSON.stringify(task.proposals.map(p => p.value)), /Harbor|Waterproof|Dual spinner/);
   assert.ok(task.proposals.some(p => p.factIds.includes('F-06')));
+  const tee = setup('content', emptyWorkspace(), {
+    identifier: 'NW-TEE-M', competitorAsin: 'B0REF00003', scope: ['item_name', 'bullet_point'],
+  });
+  assert.equal(tee.task.listing.bullet_point.length, 5);
+  assert.ok(tee.task.issues.every(issue => issue.rule === 'QUALITY'));
+  assert.ok(tee.task.issues.some(issue => issue.field === 'bullet_point' && /成衣平量尺码/.test(issue.text)));
+  tee.act('generate');
+  const snapshot = present(tee.workspace, tee.task);
+  assert.ok(snapshot.benchmark.opportunities.some(item => item.factId === 'F-08' && item.supported && !item.covered));
+  assert.match(JSON.stringify(tee.task.proposals), /67 cm body length/);
+  assert.doesNotMatch(JSON.stringify(tee.task.proposals), /69 cm|104 cm|UPF 50\+/);
+  assert.ok(snapshot.scores.draft.total > snapshot.scores.listing.total);
 });
 
 test('演示评分按同口径比较原值、待审提案、确认范围和实际回读', () => {
@@ -366,6 +388,8 @@ test('演示评分按同口径比较原值、待审提案、确认范围和实�
   const { task, act, workspace } = context;
   prepare(context);
   const initial = present(workspace, task).scores;
+  assert.equal(initial.before.max, 12);
+  assert.equal(initial.before.rows.reduce((sum, row) => sum + row.checks.filter(check => check.passed).length, 0), initial.before.total);
   assert.ok(initial.draft.total > initial.before.total);
   assert.deepEqual(initial.selections[''], initial.listing);
   assert.deepEqual(initial.selections['bullet_point,item_name,material'], initial.draft);
@@ -403,13 +427,33 @@ test('服装五点改稿需逐条匹配证据，保存后只撤销五点确认',
   assert.deepEqual(Object.keys(task.confirmations).sort(), ['item_name', 'material']);
   assert.throws(() => act('confirm', { field: 'bullet_point', confirmed: true, revision }), /刷新确认/);
   const scores = present(workspace, task).scores;
-  assert.ok(scores.draft.total < scores.ai.total);
+  // Replacing the supported audience line with a supported package count preserves the covered buyer questions.
+  assert.equal(scores.draft.total, scores.ai.total);
   act('confirm', { field: 'bullet_point', confirmed: true, revision: task.revision });
   act('preview');
   act('submit', { revision: task.revision });
   complete(context);
   assert.equal(task.listing.bullet_point.at(-1), 'One T-shirt');
   assert.equal(task.state, 'COMPLETED');
+  const existing = setup('content', emptyWorkspace(), { identifier: 'NW-TEE-M', scope: ['item_name', 'bullet_point'] });
+  existing.act('generate');
+  const before = [...existing.task.listing.bullet_point];
+  const wording = 'Size M measures 67 cm in body length and 100 cm around the chest (garment measurements).';
+  const changed = [wording, ...before.slice(1)];
+  const trial = previewBulletEdit(existing.task, existing.task.revision, changed);
+  assert.equal(trial.rows[0].factId, 'F-08');
+  assert.ok(trial.rows.slice(1).every(row => row.status === 'retained'));
+  assert.ok(trial.after > trial.before);
+  assert.equal(previewBulletEdit(existing.task, existing.task.revision, [wording.replace('100', '104'), ...before.slice(1)]).valid, false);
+  existing.act('edit-bullets', { revision: existing.task.revision, lines: changed });
+  assert.deepEqual(existing.task.proposals.find(item => item.field === 'bullet_point').factIds, ['F-08']);
+  existing.act('adopt', { revision: existing.task.revision, fields: ['bullet_point'] });
+  assert.equal(summarizeTask(existing.task).next, '核对并提交已确认字段');
+  existing.act('submit', { revision: existing.task.revision });
+  assert.equal(summarizeTask(existing.task).queue, 'waiting');
+  existing.act('verify');
+  assert.deepEqual(existing.task.listing.bullet_point, changed);
+  assert.equal(summarizeTask(existing.task).queue, 'action');
 });
 
 test('暂停 Amazon 写入阻止发送，但不阻止预检和未决回读', () => {
@@ -417,7 +461,7 @@ test('暂停 Amazon 写入阻止发送，但不阻止预检和未决回读', () 
   const { task, act, workspace } = context;
   workspace.amazon = { writePaused: true };
   prepare(context);
-  assert.throws(() => act('submit', { revision: task.revision }), /暂停 Mock 写入/);
+  assert.throws(() => act('submit', { revision: task.revision }), /暂停写入/);
   assert.equal(task.operation, null);
   assert.ok(task.toolCalls.some(call => call.id === 'preview'));
   assert.ok(!task.toolCalls.some(call => call.id === 'send'));
@@ -427,7 +471,7 @@ test('暂停 Amazon 写入阻止发送，但不阻止预检和未决回读', () 
   act('verify');
   assert.ok(task.toolCalls.some(call => call.id === 'verify'));
   assert.equal(task.operation.attempts.length, 1);
-  assert.throws(() => act('continue-submit'), /暂停 Mock 写入/);
+  assert.throws(() => act('continue-submit'), /暂停写入/);
 });
 
 test('工具可新增、编辑、换绑及恢复，实际读取使用绑定的配置版本', () => {

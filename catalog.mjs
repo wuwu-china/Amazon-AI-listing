@@ -48,17 +48,20 @@ export const competitorCatalog = [
   ['B0REF00003', 'SHIRT', 'Morrow Lane Crewneck Tee, Regular Fit', 'Reinforced neckline', 'Everyday layering', 'UPF 50+ sun protection'],
   ['B0REF00004', 'PANTS', 'Morrow Lane Utility Cargo Trousers', 'Six utility pockets', 'Everyday casual wear', 'Water-repellent finish'],
   ['B0REF00005', 'DRESS', 'Morrow Lane Sleeveless Midi Dress', 'Elastic waist', 'Casual daytime outings', 'Wrinkle-free finish'],
-].map(([asin, type, title, ...bullets]) => ({ asin, type, title, bullets }));
+].map(([asin, type, title, ...bullets]) => ({ asin, type, title, bullets,
+  sizeNote: type === 'SHIRT' ? 'Size M garment measurements: 69 cm body length and 104 cm chest circumference.' : undefined }));
 
 export const scenarioPresets = [
-  { id: 'normal', sku: 'NW-TEE-M', label: 'T 恤必填补齐', detail: '核对面料和成衣尺码，补齐材质并回读', group: '常用' },
-  { id: 'content', sku: 'NW-TEE-M', label: 'T 恤竞品对标', detail: '材质已有值，对照竞品优化标题和五点', group: '常用', analysisMode: 'compare' },
-  { id: 'diagnose-only', sku: 'NW-CARRY-20', label: '登机箱仅诊断', detail: '检查类目规则和缺证声明，复制问题清单', group: '常用', objective: 'diagnose' },
-  { id: 'missing', sku: 'NW-DRESS-S', label: '证据缺失', detail: '连衣裙先出有据建议，再补供应商面料单', group: '异常' },
-  { id: 'wrong-variant', sku: 'NW-TEE-M', label: '错 SKU 证据', detail: '误选工装裤面料单，查看拦截后换回', group: '异常' },
-  { id: 'unknown', sku: 'NW-CARGO-L', label: '提交结果未知', detail: '工装裤首次写入无响应，暂停其他字段', group: '异常' },
-  { id: 'partial', sku: 'NW-TOTE-SAND', label: '部分成功', detail: '托特包五点被拒绝，回读保存已生效字段', group: '异常' },
-  { id: 'conflict', sku: 'NW-CARRY-24', label: '提交前原值变化', detail: '大号箱确认后原值变化，检查阻断和重审', group: '异常' },
+  { id: 'content', sku: 'NW-TEE-M', label: 'T 恤五点太泛 · 竞品对标', detail: '已有完整五点。用自家成衣实测回答买家的尺码问题。', group: '日常优化', analysisMode: 'compare' },
+  { id: 'cargo-copy', scenario: 'content', sku: 'NW-CARGO-L', label: '工装裤卖点重复', detail: '把反复出现的日常穿着，换成具体口袋设计和使用场景。', group: '日常优化' },
+  { id: 'tote-copy', scenario: 'content', sku: 'NW-TOTE-SAND', label: '托特包缺少选购信息', detail: '对照同类商品，补清包宽、内袋和通勤用途。', group: '日常优化', analysisMode: 'compare' },
+  { id: 'normal', sku: 'NW-TEE-M', label: 'T 恤必填材质缺失', detail: '核对同 SKU 面料单，补齐类目必填值。', group: '规则检查' },
+  { id: 'diagnose-only', sku: 'NW-CARRY-20', label: '登机箱仅诊断', detail: '检查类目规则和缺证声明，复制问题清单。', group: '规则检查', objective: 'diagnose' },
+  { id: 'missing', sku: 'NW-DRESS-S', label: '证据缺失', detail: '连衣裙先出有据建议，再补供应商面料单', group: '异常恢复' },
+  { id: 'wrong-variant', sku: 'NW-TEE-M', label: '错 SKU 证据', detail: '误选工装裤面料单，查看拦截后换回', group: '异常恢复' },
+  { id: 'unknown', sku: 'NW-CARGO-L', label: '提交结果未知', detail: '工装裤首次写入无响应，暂停其他字段', group: '异常恢复' },
+  { id: 'partial', sku: 'NW-TOTE-SAND', label: '部分成功', detail: '托特包五点被拒绝，回读保存已生效字段', group: '异常恢复' },
+  { id: 'conflict', sku: 'NW-CARRY-24', label: '提交前原值变化', detail: '大号箱确认后原值变化，检查阻断和重审', group: '异常恢复' },
 ];
 
 export function catalogEvidence(item) {
@@ -75,10 +78,22 @@ export function catalogEvidence(item) {
   ];
 }
 
+const liveCopy = {
+  'NW-TEE-M': ['A clean, simple tee for everyday wear.', 'Classic crew neck with an easy-to-style look.',
+    'Pair it with your favorite jeans.', 'A casual staple for your daily wardrobe.', 'Available in White.'],
+  'NW-CARGO-L': ['A casual pair of cargo pants for everyday wear.', 'An everyday style for your casual wardrobe.',
+    'Made for casual days.', 'Pair with a tee for a simple look.', 'Available in Olive.'],
+  'NW-TOTE-SAND': ['An everyday tote for your essentials.', 'A simple look for daily use.', 'Carry what you need when heading out.',
+    'Easy to pair with casual outfits.', 'Available in Sand.'],
+};
+
 export function initialListingFor(item, scenario) {
   return {
     item_name: item.currentTitle,
-    bullet_point: [item.type === 'LUGGAGE' ? 'Waterproof for every trip' : 'Waterproof for any occasion'],
+    bullet_point: scenario === 'content' ? liveCopy[item.sku] ?? [
+      'A simple design for everyday use.', 'A classic look for daily use.', 'A practical choice for your routine.',
+      'Designed for everyday use.', 'Available in ' + item.color + '.',
+    ] : [item.type === 'LUGGAGE' ? 'Waterproof for every trip' : 'Waterproof for any occasion'],
     material: scenario === 'content' ? item.material : null,
     ...(item.type === 'LUGGAGE' ? { batteries_required: false, batteries_included: null } : {}),
     color: item.color,

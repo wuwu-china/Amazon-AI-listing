@@ -17,7 +17,8 @@ const labels = {
 const steps = ['诊断结果', '事实与证据', '建议与确认', '执行与核验'];
 const ruleLabels = {
   REQUIRED: '必填缺失', CONDITION_UNKNOWN: '条件待确认', CONDITIONAL_REQUIRED: '条件必填',
-  ENUM: '枚举不符', FORMAT: '格式检查', UNSUPPORTED_CLAIM: '缺少依据', QUALITY: '可优化',
+  ENUM: '枚举不符', FORMAT: '格式检查', TITLE_LENGTH: '标题过长', TITLE_REPEAT: '标题重复用词',
+  BULLET_POLICY: '平台限制声明', UNSUPPORTED_CLAIM: '缺少依据', QUALITY: '可优化',
 };
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
@@ -30,8 +31,11 @@ let surface = 'seller';
 let showLogs = false;
 let focusReviewField = '';
 let activeIssue = '';
-let draft = { objective: 'improve', identifierType: 'sku', scenario: 'normal' };
+let verificationOffline = false;
+let draft = { objective: 'improve', identifierType: 'sku', scenario: 'content', preset: 'content', analysisMode: 'compare',
+  scope: ['item_name', 'bullet_point'], resetScenario: true };
 let bulletDraft = null;
+let bulletPreviewTimer;
 const omittedRecommendations = new Map();
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c =>
@@ -51,6 +55,15 @@ const alert = (title, text, kind = '') => '<div class="alert ' + kind + '"><stro
 const panel = (heading, description, body) => '<section class="panel"><div class="panel-header"><div><h2>' +
   esc(heading) + '</h2>' + (description ? '<p>' + esc(description) + '</p>' : '') + '</div></div>' + body + '</section>';
 const actions = (...children) => '<div class="actions">' + children.join('') + '</div>';
+const wideReading = matchMedia('(min-width: 1000px)');
+const scanDetails = (title, body, { className = '', open = false } = {}) =>
+  '<details' + (open ? '' : ' data-wide-details') + (className ? attr('class', className) : '') + (open || wideReading.matches ? ' open' : '') +
+  '><summary>' + title + '</summary>' + body + '</details>';
+wideReading.addEventListener('change', ({ matches }) => {
+  for (const section of document.querySelectorAll('[data-wide-details]')) {
+    if (matches || !section.contains(document.activeElement)) section.open = matches;
+  }
+});
 const heading = (title, description, context = '', state = '') => '<header class="page-heading"><div>' +
   (context ? '<div class="page-context">' + esc(context) + '</div>' : '') +
   '<h1 tabindex="-1">' + esc(title) + '</h1><p>' + esc(description) + '</p></div>' +
@@ -82,6 +95,10 @@ function editUrl(replace = false) {
   if (task && activeIssue && step === 0) search.set('issue', activeIssue);
   if (surface !== 'seller') search.set('surface', surface);
   if (surface === 'system' && adminTab !== 'workflow') search.set('settings', adminTab);
+  if (surface === 'system' && adminTab === 'knowledge') {
+    if (directoryTab !== 'products') search.set('directory', directoryTab);
+    if (directoryTab === 'references' && referenceCategory !== '服装') search.set('category', referenceCategory);
+  }
   if (surface === 'system' && inspectedTask) search.set('inspect', inspectedTask);
   if (surface === 'system' && adminTab === 'workflow' && workflowStage) search.set('stage', workflowStage);
   url.search = search;
@@ -89,8 +106,7 @@ function editUrl(replace = false) {
 }
 
 function defaultStep(current) {
-  if (current.operation) return 3;
-  return current.proposals.length ? 2 : 0;
+  return current.operation ? 3 : 0;
 }
 
 function displayNotice(message = '', type = '') {
@@ -103,18 +119,22 @@ function navigationMarkup() {
     (!task || (i > 0 && (!task.bound || task.objective === 'diagnose')) ? ' disabled' : '') + '>' + esc(label) + '</button>';
   return '<button type="button" class="nav-button new-task" data-action="new">＋ 创建任务</button>' +
     '<div class="nav-heading">当前流程</div>' + stepButton(0, '1 · 诊断与采纳') + stepButton(3, '2 · 执行与核验') +
-    (task?.bound && task.objective === 'improve' ? '<details class="optional-steps"' + ([1, 2].includes(step) ? ' open' : '') +
-      '><summary>证据与编辑</summary>' + stepButton(1, steps[1]) + stepButton(2, steps[2]) + '</details>' : '') +
+    (task?.bound && task.objective === 'improve' ? scanDetails('证据与编辑', stepButton(1, steps[1]) + stepButton(2, steps[2]),
+      { className: 'optional-steps', open: [1, 2].includes(step) }) : '') +
     '<div class="nav-rule"></div><button type="button" class="nav-button log-button" data-action="logs" aria-expanded="' +
     showLogs + '">任务日志</button>';
 }
 
 function logMarkup() {
-  return panel('任务记录', '按创建时间查看诊断、提交及核验记录。', workspace.tasks.length ? '<div class="log-list">' +
-    workspace.tasks.map(item => '<div class="log-row"><span><strong>' + esc(workspace.scenarios[item.scenario]) +
-      '</strong><small>' + esc(item.sku || '待绑定') + ' · ' + date(item.createdAt) + ' · ' + esc(item.id.slice(0, 8)) + '</small></span>' +
-      status(item.state) + button('打开任务', 'task', { id: item.id }) + '</div>').join('') + '</div>' :
-    '<p class="empty">创建后，任务会保存在这里。</p>');
+  if (!workspace.tasks.length) return panel('任务记录', '', '<p class="empty">创建后，任务会保存在这里。</p>');
+  return [['action', '待我处理'], ['waiting', '等待核验'], ['done', '已完成']].map(([key, title]) => {
+    const rows = workspace.tasks.filter(item => item.queue === key);
+    return rows.length ? panel(title + '（' + rows.length + '）', '', '<div class="log-list">' +
+      rows.map(item => '<div class="log-row"><span><strong>' + esc(workspace.scenarios[item.scenario]) +
+        '</strong><small>' + esc(item.sku || '待绑定') + ' · ' + date(item.createdAt) + ' · ' + esc(item.id.slice(0, 8)) + '</small></span>' +
+        status(item.state) + button(item.next, 'task', { id: item.id, style: key === 'action' ? 'secondary' : 'ghost' }) + '</div>').join('') +
+      '</div>') : '';
+  }).join('');
 }
 
 function selectedProduct() {
@@ -123,28 +143,34 @@ function selectedProduct() {
 
 function caseCard() {
   const p = selectedProduct();
-  return '<aside class="preview-case"><div class="case-copy">' + badge(p.category + ' · ERP Mock') +
-    '<h2>' + esc(p.name) + '</h2><p>' + esc(p.variant) + '</p><div class="metadata">' +
-    [['Seller SKU', p.sku], [p.fitNote ? '成衣平量规格' : '商品规格', p.dimensions], ['商品特点', p.feature], ['美国站商品类型', p.type]].map(([key, value]) =>
+  return '<aside class="preview-case" aria-label="当前 ERP 商品"><div class="case-copy">' +
+    '<h2>' + esc(p.name) + '</h2><p>' + esc([p.variant, p.sku, p.type].join(' · ')) + '</p><div class="metadata">' +
+    [[p.fitNote ? '成衣平量' : '规格', p.dimensions], ['特点', p.feature]].map(([key, value]) =>
       '<div><span>' + esc(key) + '</span><span class="case-value">' + esc(value) + '</span></div>').join('') + '</div></div></aside>';
 }
 
 function presetMarkup() {
-  return panel('演示场景', '3 条常用、5 条异常。选择后带入商品和可重复的模拟快照。', ['常用', '异常'].map(group =>
-    '<div class="preset-group"><h3>' + group + '</h3>' + workspace.scenarioPresets.filter(item => item.group === group).map(item =>
-      '<button type="button" class="preset"' + attr('data-action', 'preset') + attr('data-id', item.id) +
-      attr('aria-pressed', draft.preset === item.id) + '><strong>' + esc(item.label) + '</strong><small>' +
-      esc(item.detail) + '</small></button>').join('') + '</div>').join(''));
+  const selected = workspace.scenarioPresets.find(item => item.id === draft.preset);
+  const featured = { content: '日常优化', missing: '证据边界', unknown: '写入安全' };
+  return panel('演示场景', '', ['日常优化', '规则检查', '异常恢复'].map(group =>
+    '<div class="preset-group"><h3>' + group + '</h3><div class="preset-options">' + workspace.scenarioPresets.filter(item => item.group === group).map(item =>
+      '<button type="button" class="preset"' + attr('data-feature', featured[item.id] || '') + attr('data-action', 'preset') + attr('data-id', item.id) +
+      attr('aria-pressed', draft.preset === item.id) + attr('title', item.detail) + '>' +
+      (featured[item.id] ? '<small aria-hidden="true">' + esc(featured[item.id]) + '</small>' : '') + esc(item.label) + '</button>').join('') + '</div></div>').join('') +
+    (selected ? '<p class="preset-description hint">' + esc(selected.detail) + '</p>' : ''));
 }
 
 function createMarkup() {
   const references = workspace.competitorCatalog.filter(item => item.type === selectedProduct().type);
-  return heading('诊断 Listing', '按 SKU 定位问题，也可对标同类商品找出可借鉴的写法。') +
-    '<div class="grid create-grid">' + panel('任务设置', '从模拟 ERP 选商品，或直接输入 SKU / ASIN。', '<form id="task-form" class="form">' +
+  return '<div class="create-grid">' + heading('诊断 Listing', '诊断自家商品，或对照同类竞品找出改进机会。') + caseCard() +
+    panel('任务设置', '', '<form id="task-form" class="form">' +
     '<fieldset><legend>分析方式</legend><div class="choices">' +
     [['own', '诊断自有 Listing'], ['compare', '分析竞品并对比']].map(([id, label]) => '<label class="option"><input type="radio" name="analysisMode" value="' +
       id + '"' + ((draft.analysisMode ?? 'own') === id ? ' checked' : '') + '>' + label + '</label>').join('') + '</div></fieldset>' +
-    '<label class="block"><span>选择商品</span><select name="selectedSku">' + ['服装', '箱包'].map(category =>
+    '<fieldset><legend>任务目标</legend><div class="choices">' +
+    [['improve', '诊断并补全指定字段'], ['diagnose', '仅诊断']].map(([id, label]) => '<label class="option"><input type="radio" name="objective" value="' +
+      id + '"' + (draft.objective === id ? ' checked' : '') + '>' + label + '</label>').join('') + '</div></fieldset>' +
+    '<label class="block"><span>选择 ERP 商品</span><select name="selectedSku">' + ['服装', '箱包'].map(category =>
       '<optgroup label="' + category + '">' + workspace.catalog.filter(item => item.category === category).map(item =>
         '<option value="' + esc(item.sku) + '"' + (selectedProduct().sku === item.sku ? ' selected' : '') + '>' +
         esc(item.name + ' · ' + item.variant + ' · ' + item.sku) + '</option>').join('') + '</optgroup>').join('') + '</select></label>' +
@@ -152,22 +178,21 @@ function createMarkup() {
     '<option value="asin"' + (draft.identifierType === 'asin' ? ' selected' : '') + '>ASIN</option></select></label>' +
     '<label class="block"><span>商品标识</span><input name="identifier" type="text" required maxlength="80" value="' +
     esc(draft.identifier ?? selectedProduct()[draft.identifierType]) + '"></label></div>' +
-    (draft.analysisMode === 'compare' ? '<label class="block"><span>同类竞品 · Mock 市场样本</span><select name="competitorAsin" required>' +
+    (draft.analysisMode === 'compare' ? '<label class="block"><span>同类竞品</span><select name="competitorAsin" required>' +
       references.map(item => '<option value="' + esc(item.asin) + '">' + esc(item.title + ' · ' + item.asin) + '</option>').join('') +
       '</select></label>' : '') +
-    '<fieldset><legend>任务目标</legend><div class="choices">' +
-    [['improve', '诊断并补全指定字段'], ['diagnose', '仅诊断']].map(([id, label]) => '<label class="option"><input type="radio" name="objective" value="' +
-      id + '"' + (draft.objective === id ? ' checked' : '') + '>' + label + '</label>').join('') + '</div></fieldset>' +
-    '<fieldset id="scope-fields"' + (draft.objective === 'diagnose' ? ' hidden disabled' : '') + '><legend>补全范围</legend><div class="checks">' +
+    '<fieldset id="scope-fields"' + (draft.objective === 'diagnose' ? ' hidden disabled' : '') + '><legend>本轮可修改字段</legend><div class="checks">' +
     Object.entries(workspace.fields).map(([id, label]) => '<label><input type="checkbox" name="scope" value="' + id + '"' +
-      (!draft.scope || draft.scope.includes(id) ? ' checked' : '') + '>' + esc(label) + '</label>').join('') + '</div></fieldset>' +
-    '<details class="scenario-settings"' + (draft.scenario !== 'normal' ? ' open' : '') + '><summary>场景设置</summary><label class="block"><span>选择演示路径</span><select name="scenario">' + Object.entries(workspace.scenarios).map(([key, label]) =>
+      (!draft.scope || draft.scope.includes(id) ? ' checked' : '') + '>' + esc(label) + '</label>').join('') + '</div>' +
+    (draft.analysisMode === 'compare' ? '<p class="hint">竞品对比覆盖标题和五点。材质只按自家商品证据核对。</p>' : '') + '</fieldset>' +
+    scanDetails('高级场景设置', '<select name="scenario" aria-label="选择演示路径">' + Object.entries(workspace.scenarios).map(([key, label]) =>
       '<option value="' + key + '"' + (draft.scenario === key ? ' selected' : '') + '>' + esc(label) + '</option>').join('') +
-    '</select></label><label class="confirm"><input type="checkbox" name="resetScenario"' + (draft.resetScenario ? ' checked' : '') +
-    '> 使用该商品的场景初始快照</label></details>' +
-    actions('<button class="primary" type="submit">' + (draft.analysisMode === 'compare' ? '读取并对标诊断' : '读取 Listing 并诊断') + '</button>',
-      button('重置模拟商品', 'reset', { style: 'ghost' })) +
-    '</form>') + '<div class="stack">' + caseCard() + presetMarkup() + '</div></div>';
+    '</select>', { className: 'scenario-settings', open: !draft.preset && !['normal', 'content'].includes(draft.scenario) }) +
+    '<label class="confirm task-snapshot"><input type="checkbox" name="resetScenario"' + (draft.resetScenario ? ' checked' : '') +
+    '> 从案例起始快照开始（取消后读取当前 Listing）</label>' +
+    '<div class="actions task-form-footer"><button class="primary" type="submit">' + (draft.analysisMode === 'compare' ? '读取并对标诊断' : '读取 Listing 并诊断') + '</button>' +
+      button('重置模拟商品', 'reset', { style: 'ghost' }) + '</div>' +
+    '</form>') + '<div class="create-scenarios">' + presetMarkup() + '</div></div>';
 }
 
 function severity(issue) {
@@ -185,20 +210,49 @@ function tally(items) {
     '<div class="tally ' + (kind ?? '') + '"><strong>' + esc(count) + '</strong><span>' + esc(label) + '</span></div>').join('') + '</div>';
 }
 
+const scoreSources = {
+  title: ['Amazon 标题规范', 'https://sellercentral.amazon.com/seller-forums/discussions/t/2f40628c-eb97-4b24-b983-cb1e331e06dc'],
+  bullets: ['Amazon 五点指南', 'https://sellercentral.amazon.com/help/hub/reference/external/GX5L8BF8GLMML6CX?language=en_us'],
+  schema: ['Amazon 类目属性规范', 'https://developer-docs.amazon/sp-api/docs/product-type-definitions-api'],
+};
+const scoreSource = ([name, url]) => '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(name) + '</a>';
+
+function scoreChanges(before, after, selection) {
+  const changes = after.rows.flatMap((row, i) => row.checks.filter((check, j) => check.passed !== before.rows[i].checks[j].passed));
+  if (!changes.length) return '<p class="hint score-delta">这次选择没有改变通过项。</p>';
+  return '<div class="score-delta">' + changes.map(check => {
+    const issue = selection && task.issueProgress.find(item => item.field === check.field &&
+      !['RESOLVED', 'CLEAR', 'KEPT'].includes(item.state));
+    const facts = check.factIds.map(id => task.facts.find(fact => fact.id === id && fact.confirmed)).filter(Boolean);
+    const source = scoreSources[check.rule];
+    const body = facts.map(fact => '<p><strong>' + esc(fact.name) + '</strong> · <span lang="en">' + esc(fact.value) +
+      '</span><br><small>' + esc(task.evidence[fact.evidenceId]?.locator ?? fact.evidenceId) + '</small></p>').join('') +
+      (source ? '<p>' + scoreSource(source) + '</p>' : '') +
+      (issue ? '<p><a href="#issue-' + esc(issue.id) + '">查看此字段的原文与建议</a></p>' : '');
+    const state = check.passed ? '新增通过' : '需要再核对';
+    const title = '<span class="' + (check.passed ? 'delta-pass' : 'delta-warn') + '">' + state + '</span>' + esc(check.name);
+    return body ? '<details><summary>' + title + '</summary><div>' + body + '</div></details>' : '<p>' + title + '</p>';
+  }).join('') + '</div>';
+}
+
 function scoreMarkup(after, label, compareTo, current = false) {
   const before = current ? task.scores?.listing : task.scores?.before;
   if (!before) return '';
-  const delta = after ? after.total - before.total : 0;
-  const metrics = (result, name) => '<div class="score-total"><span>' + esc(name) + '</span><strong>' + result.total +
-    '<small> / 100</small></strong><meter aria-label="' + esc(name) + '" min="0" max="100" value="' + result.total + '"></meter></div>';
-  return panel(after ? '优化前后评分' : '当前 Listing 评分', '基于 Mock 类目规则、已确认商品证据与买家信息覆盖。',
-    '<div class="score-summary">' + metrics(before, current ? '当前 Listing' : '任务初始快照') + (task.scores.ai && step === 2 ? metrics(task.scores.ai, '原 AI 建议预估') : '') + (after ? metrics(after, label) +
-      badge((delta > 0 ? '+' : '') + delta + ' 分', delta > 0 ? 'ok' : delta < 0 ? 'warn' : '') : '') + '</div>' +
+  return panel(after ? '优化前后评分' : 'Listing 诊断评分', '', '<table class="content-checks"><thead><tr>' +
+    '<th scope="col">评分维度</th><th scope="col">' + (current ? '原 Listing' : '任务初始快照') +
+    '</th>' + (after ? '<th scope="col">' + esc(label) + '</th>' : '') + '</tr></thead><tbody>' +
+    '<tr class="content-score-total"><th scope="row">通过项数</th><td><strong>' + esc(before.total) +
+    '</strong> / ' + esc(before.max) + '</td>' + (after ? '<td><strong>' + esc(after.total) + '</strong> / ' + esc(after.max) + '</td>' : '') + '</tr>' +
+    (after ? '<tr><td colspan="3">' + scoreChanges(before, after, current) + '</td></tr>' : '') +
+    before.rows.map((row, i) => {
+      const cells = after ? [row, after.rows[i]] : [row];
+      return '<tr><th scope="row">' + esc(row.label) + '</th>' + cells.map(result => '<td><strong>' +
+        esc(result.points) + ' / ' + esc(result.max) + '</strong><ul class="score-checklist">' + result.checks.map(check =>
+          '<li>' + (check.passed ? '通过 · ' : '待改 · ') + esc(check.name) + '</li>').join('') + '</ul></td>').join('') + '</tr>';
+    }).join('') + '</tbody></table>' +
     (compareTo ? '<p class="hint">' + esc(compareTo) + '</p>' : '') +
-    (current ? '' : '<details><summary>查看评分依据</summary>') + '<dl class="score-rubric">' + before.rows.map((row, i) =>
-      '<div><dt>' + esc(row.label) + '</dt><dd><strong>' + row.points + (after ? ' → ' + after.rows[i].points : '') + ' / ' + row.max +
-      '</strong><span>' + esc(after ? after.rows[i].detail : row.detail) + '</span></dd></div>').join('') +
-    '</dl><p class="hint">分数衡量内容质量。排名、流量与转化需要线上数据验证。</p>' + (current ? '' : '</details>'));
+    '<p class="hint">每项通过计 1。评分覆盖标题、五点和类目属性。</p>' +
+    '<p class="hint">' + Object.values(scoreSources).map(scoreSource).join(' · ') + '</p>');
 }
 
 function selectionScore() {
@@ -212,22 +266,57 @@ function bulletEditor(proposal) {
   bulletDraft = readBulletDraft();
   const ownDraft = Boolean(bulletDraft);
   const stale = ownDraft && bulletDraft.base !== proposal.value.join('\n');
-  return '<details class="bullet-editor"' + (ownDraft ? ' open' : '') + '><summary>改写五点</summary>' +
-    '<form class="form" id="bullet-form"><label class="block"><span>我的改稿 · 每行一条</span><textarea name="lines" rows="5" maxlength="1400">' +
-    esc(ownDraft ? bulletDraft.value : proposal.value.join('\n')) + '</textarea></label>' +
+  const before = Array.isArray(proposal.before) ? proposal.before : [];
+  const suggested = task.bulletOriginal ?? proposal.value;
+  const draftLines = ownDraft ? bulletDraft.value.split('\n') : proposal.value;
+  const count = Math.min(5, Math.max(before.length, suggested.length, draftLines.length));
+  return '<div class="bullet-editor"><form class="form" id="bullet-form"><div class="bullet-editor-head"><h3>逐条审改五点</h3>' +
+    button('从原稿开始，只改想改的条目', 'bullet-original', { style: 'ghost' }) + '</div>' +
+    '<div class="bullet-rows">' + Array.from({ length: count }, (_, i) => '<section class="bullet-row"><h4>第 ' + (i + 1) + ' 条 <span data-bullet-status></span></h4>' +
+      values([['原句', before[i] ?? '原文无此条'], ['建议', suggested[i] ?? '暂无建议']]) +
+      '<div class="actions">' + (before[i] ? button('保留原句', 'bullet-choice', { id: 'before:' + i, style: 'ghost' }) : '') +
+      (suggested[i] ? button('使用建议', 'bullet-choice', { id: 'suggested:' + i, style: 'ghost' }) : '') + '</div>' +
+      '<label class="block"><span>第 ' + (i + 1) + ' 条改稿</span><textarea name="line" rows="2" maxlength="280">' +
+      esc(draftLines[i] ?? '') + '</textarea></label></section>').join('') + '</div>' +
     (ownDraft ? '<p class="hint">' + (stale ? '已恢复本地草稿。期间建议已更新，请核对新旧内容后再应用。' : '草稿已保存在此浏览器，尚未用于提交。') + '</p>' : '') +
-    '<div id="bullet-feedback" role="status" class="hint">可调整顺序、删减，或用下列有据卖点替换。保存后重新核对评分和确认。</div>' +
-    '<details><summary>查看可用的有据卖点</summary><ul>' + task.bulletOptions.map(option => '<li lang="en">' +
-    esc(option.value) + ' <code>' + esc(option.factId) + '</code></li>').join('') + '</ul></details>' +
-    actions('<button class="secondary" type="submit">' + (stale ? '在最新建议上校验并保存' : '校验并保存改稿') + '</button>',
+    '<div id="bullet-feedback" role="status" class="hint"></div>' +
+    scanDetails('可用的有据卖点', '<ul>' + task.bulletOptions.map(option => '<li lang="en">' +
+    esc(option.value) + ' <code>' + esc(option.factId) + '</code></li>').join('') + '</ul>') +
+    actions('<button class="secondary" type="submit" data-bullet-save disabled>' + (stale ? '在最新建议上校验并保存' : '校验并保存改稿') + '</button>',
       '<button type="submit" name="restore" value="yes" class="ghost">恢复 AI 建议</button>',
-      ownDraft ? button('放弃本地草稿', 'discard-draft', { style: 'ghost' }) : '') + '</form></details>';
+      ownDraft ? button('放弃本地草稿', 'discard-draft', { style: 'ghost' }) : '') + '</form></div>';
 }
 
+function openIssues() {
+  return task.issueProgress.filter(issue => !['RESOLVED', 'CLEAR', 'KEPT', 'PENDING'].includes(issue.state))
+    .sort((a, b) => severity(a) - severity(b) || Number(b.field === 'bullet_point') - Number(a.field === 'bullet_point'));
+}
+
+function priorityIssue() {
+  return openIssues()[0];
+}
+
+function priorityMarkup() {
+  const issues = openIssues();
+  const counts = issueCounts(issues);
+  return '<section class="panel priority-issue"><div class="priority-header"><h2>问题概览</h2><strong>' +
+    issues.length + ' 项待处理 · ' + new Set(issues.map(issue => issue.field)).size + ' 个字段</strong></div>' +
+    '<div class="diagnosis-totals">' + ['必须修复', '缺少依据', '可选优化'].map((label, index) =>
+      '<span class="badge ' + ['danger', 'warn', ''][index] + '">' + counts[index] + ' ' + label + '</span>').join('') + '</div>' +
+    '<ul class="diagnosis-items">' + issues.map((issue, index) => {
+      const proposal = task.proposals.find(item => item.field === issue.field);
+      const name = issue.field === 'bullet_point' && proposal ? '逐条审改五点' : '处理' + issue.label;
+      const canEdit = (!task.operation || operationFinished()) && Object.hasOwn(task.fields, issue.field);
+      return '<li><div><strong>' + esc(issue.label) + '</strong> ' + (index === 0 ? badge('建议先处理') : '') +
+        '<p>' + esc(issue.text) + '</p></div>' + (canEdit ? button(name, 'focus-issue', { id: issue.id, style: index === 0 ? 'primary' : 'secondary' }) :
+          '<a href="#issue-' + esc(issue.id) + '">查看详情</a>') + '</li>';
+    }).join('') + '</ul>' + (!issues.length ? '<p class="hint">当前没有待处理的问题。</p>' : '') + '</section>';
+}
 function benchmarkMarkup() {
   const report = task.benchmark;
   if (!report) return '';
-  return panel('竞品对标', 'Mock 市场快照 · ' + report.asin + ' · ' + report.title,
+  return panel('竞品对标', report.asin + ' · ' + report.title,
+    '<p class="hint">对比标题和五点的写法。商品材质由同 SKU 资料核对，竞品材质、图片、A+ 和关键词未纳入对比。</p>' +
     '<div class="benchmark-list">' + report.opportunities.map(item => {
       const fact = item.supported && task.facts.find(f => f.id === item.factId);
       const issue = referenceIssue(item.field);
@@ -235,9 +324,10 @@ function benchmarkMarkup() {
       return '<article class="benchmark-card"><div class="line"><strong>' + esc(item.label) + '</strong>' +
         badge(fact ? item.covered ? '当前已覆盖' : '有自家依据' : '缺少依据 · 不可采纳', fact ? 'ok' : 'warn') + '</div>' +
         values([['竞品页面原文', item.observed], ['自家可用表达', fact ? item.own : '自家无相应独立证据']]) +
-        '<div class="benchmark-actions">' + (fact ? '<details><summary>查看自家证据</summary>' + evidenceCard(fact) + '</details>' :
+        '<div class="benchmark-actions">' + (fact ? scanDetails('自家证据', evidenceCard(fact)) :
           '<p class="hint">保留为对标观察。确认自家资料后再写入商品声明。</p>') +
-        (canUse ? button(item.field === 'bullet_point' ? '用于五点改稿' : '审阅标题建议', 'reference-edit', { id: item.factId }) : '') +
+        (canUse ? button(task.scope.includes(item.field) ? item.field === 'bullet_point' ? '用于五点改稿' : '审阅标题建议' :
+          '加入' + task.fields[item.field] + '修改范围', 'reference-edit', { id: item.factId }) : '') +
         '</div></article>';
     }).join('') + '</div>');
 }
@@ -257,7 +347,8 @@ function diagMarkup() {
   }
   const scope = task.objective === 'diagnose' ? '仅诊断' : task.scope.map(field => task.fields[field]).join('、');
   return heading('Listing 诊断结果', '查看需要处理的字段，再确认本轮改动。', context(), task.state) +
-    '<div id="selection-score" aria-live="polite">' + selectionScore() + '</div>' + recommendationControls() +
+    '<div class="diagnostic-overview">' + priorityMarkup() + '<div id="selection-score" aria-live="polite">' + selectionScore() + '</div></div>' +
+    recommendationControls() +
     (task.benchmark ? '<div class="diagnostic-jumps"><a href="#diagnostic-issues">查看自家问题</a><a href="#diagnostic-benchmark">查看竞品对标</a></div>' : '') +
     '<div id="diagnostic-issues" class="diagnostic-issues">' +
     (!task.issueProgress.length && !task.proposals.length ? panel('当前未发现问题', '根据这次读取的 Listing 和已启用规则检查。', '') : '') +
@@ -272,12 +363,12 @@ function diagMarkup() {
     (task.benchmark ? '<div id="diagnostic-benchmark">' + benchmarkMarkup() + '</div>' : '') +
     ((task.editorialFindings ?? []).length ? panel('文案诊断补充', task.model, '<ul>' + task.editorialFindings.map(item =>
       '<li><strong>' + esc(task.fields[item.field]) + '</strong> · ' + esc(item.reason) + '。' + esc(item.action) + '</li>').join('') + '</ul>') : '') +
-    '<details class="panel"><summary>查看读取信息与类目规则</summary><p>读取时间 ' + date(task.readAt) + '</p><div class="metadata"><div><span>任务范围</span><strong>' +
-      esc(scope) + '</strong></div><div><span>Schema</span><code>Mock 投影</code></div></div>' +
-      (task.schema.conditional ? '<details><summary>展开条件与枚举规则</summary><p>需要电池时，必须说明是否包含电池。两个字段在 Demo 中的枚举为 true / false。</p></details>' : '') +
-      '<a href="' + esc(task.product.schemaSource) + '" target="_blank" rel="noreferrer">Amazon 商品类型规则说明</a></details>' +
-    '<details class="panel"><summary>查看 Listing 原文</summary>' + Object.entries(task.fields).map(([id, label]) =>
-      '<div class="issue"><strong>' + esc(label) + '</strong><div lang="en">' + listingValue(task.listing[id]) + '</div></div>').join('') + '</details>' +
+    '<div class="scan-grid">' + scanDetails('读取信息与类目规则', '<p>读取时间 ' + date(task.readAt) + '</p><div class="metadata"><div><span>任务范围</span><strong>' +
+      esc(scope) + '</strong></div></div>' +
+      (task.schema.conditional ? '<p>需要电池时，必须说明是否包含电池。两个字段在 Demo 中的枚举为 true / false。</p>' : '') +
+      '<a href="' + esc(task.product.schemaSource) + '" target="_blank" rel="noreferrer">Amazon 商品类型规则说明</a>', { className: 'panel' }) +
+    scanDetails('Listing 原文', Object.entries(task.fields).map(([id, label]) =>
+      '<div class="issue"><strong>' + esc(label) + '</strong><div lang="en">' + listingValue(task.listing[id]) + '</div></div>').join(''), { className: 'panel' }) + '</div>' +
     actions(task.objective === 'diagnose' ? button('复制问题清单', 'copy') :
       button('查看全部商品证据', 'step', { id: '1' }), button('返回创建任务', 'new', { style: 'ghost' }));
 }
@@ -287,10 +378,13 @@ function selectedRecommendations() {
 }
 
 function recommendationControls() {
-  if (!editable() || !task.proposals.length) return '';
+  const fallback = task.modelRun?.status === 'fallback' ?
+    alert('模型调用未完成，已切换到规则建议', task.modelRun.reason, 'warn') : '';
+  if (!editable() || !task.proposals.length) return fallback;
   const fields = selectedRecommendations();
-  return '<div class="adopt-bar"><div><strong id="adopt-count">已选 ' + fields.length + ' 项建议</strong>' +
-    '<p class="hint">采纳表示确认所选改动。检查通过后，由你发起模拟提交。' + esc(task.model ? ' · ' + (task.model === '本地模拟' ? '本地规则建议' : task.model) : '') + '</p></div>' +
+  return fallback + '<div class="adopt-bar"><div><strong id="adopt-count">已选 ' + fields.length + ' 项建议</strong>' +
+    '<p class="hint">采纳表示确认所选改动。检查通过后，由你发起模拟提交。' +
+    (task.modelRun?.status === 'model' ? ' · ' + esc(task.model) : '') + '</p></div>' +
     button('采纳所选并检查', 'adopt', { style: 'primary', disabled: !canAdopt(fields) }) + '</div>';
 }
 
@@ -327,7 +421,8 @@ function issueBoard(result = false, level = null) {
     const explanation = issue.rule === 'REQUIRED' ? issue.field === 'material' ?
       '该类目要求填写商品材质。核对供应商面料单并补齐后，才能继续提交其他修改。' :
       '该类目要求填写「' + issue.label + '」。补齐后才能继续提交其他修改。' : issue.text;
-    return '<article class="issue problem-card' + (active ? ' problem-active' : '') + '"><div class="issue-action"><div><div class="badges">' +
+    return '<article class="issue problem-card' + (active ? ' problem-active' : '') + '"' +
+      (result ? '' : attr('id', 'issue-' + issue.id)) + '><div class="issue-action"><div><div class="badges">' +
       '<strong>' + esc(issue.label) + '</strong>' +
       (result ? badge(['必须修复', '缺少依据', '可选优化'][priority], ['danger', 'warn', ''][priority]) : '') +
       badge(problemLabels[issue.state], done ? 'ok' : issue.state === 'OPEN' ? '' : 'warn') + '</div><p>' +
@@ -391,8 +486,8 @@ function factsMarkup() {
     '</div><p class="value">' + (!fact.available ? '待补充供应商材质单' :
       fact === material && task.needsExtraction ? '请从资料提取候选值' : esc(fact.value)) +
     '</p>' + (fact.available && !(fact === material && task.needsExtraction) ?
-      '<details' + (!fact.confirmed ? ' open' : '') + '><summary>查看证据</summary>' + evidenceCard(fact) +
-      (fact.quote ? '<p><strong>校验通过的引文</strong> ' + esc(fact.quote) + '</p>' : '') + '</details>' : '') +
+      scanDetails('证据原文', evidenceCard(fact) +
+      (fact.quote ? '<p><strong>校验通过的引文</strong> ' + esc(fact.quote) + '</p>' : ''), { open: !fact.confirmed }) : '') +
     (fact === material && editable() ? materialControls(fact) : '') + '</article>').join('');
   return heading('商品事实与证据', '核对证据后，才能将材质、尺寸等声明用于补全。', context(), task.state) +
     (!material.confirmed ?
@@ -408,17 +503,25 @@ function proposalMarkup(p, inline = false) {
   return '<article class="' + (inline ? 'issue inline-proposal' : 'panel') + '"><div class="panel-header"><div><h2 tabindex="-1"' +
     attr('data-review-field', p.field) + '>' + esc(task.fields[p.field]) + '</h2><p>' + esc(description[p.field]) + '</p></div>' +
     '<div class="badges">' + badge(task.confirmations[p.field] ? '已人工确认' : '待人工确认', task.confirmations[p.field] ? 'ok' : '') + '</div></div>' +
-    values([['当前 Listing', p.before], ['补全建议', p.value]]) +
+    (p.field === 'bullet_point' && editable() ? bulletEditor(p) : values([['当前 Listing', p.before], ['补全建议', p.value]])) +
+    (p.field === 'item_name' && editable() && task.titleOptions?.length > 1 ?
+      '<label class="block"><span>标题表达</span><select id="title-choice">' + task.titleOptions.map(option =>
+        '<option' + attr('value', option.id) + (option.id === p.id ? ' selected' : '') + '>' + esc(option.value) +
+        '</option>').join('') + '</select></label>' : '') +
     proposalEvidence(p) +
-    (p.field === 'bullet_point' && editable() ? bulletEditor(p) : '') +
     '<label class="confirm"><input type="checkbox"' + attr('data-confirm', p.field) +
     (task.confirmations[p.field] ? ' checked' : '') + (!editable() ? ' disabled' : '') + '> 确认此字段改动</label></article>';
 }
 
 function proposalEvidence(proposal) {
-  return '<details class="proposal-evidence"><summary>' + proposal.factIds.length + ' 条已确认事实支持 · 查看原文</summary>' +
-    proposal.factIds.map(id => task.facts.find(fact => fact.id === id)).filter(Boolean).map(fact =>
-      '<div><strong>' + esc(fact.name) + '</strong>' + evidenceCard(fact) + '</div>').join('') + '</details>';
+  const sources = new Map();
+  for (const id of proposal.factIds) {
+    const fact = task.facts.find(item => item.id === id);
+    if (fact) sources.set(fact.evidenceId, [...(sources.get(fact.evidenceId) ?? []), fact]);
+  }
+  return scanDetails(proposal.factIds.length + ' 条已确认事实', '<div class="proposal-evidence-grid">' +
+    [...sources.values()].map(facts => '<div><strong>' + esc(facts.map(fact => fact.name).join('、')) + '</strong>' +
+      evidenceCard(facts[0]) + '</div>').join('') + '</div>', { className: 'proposal-evidence' });
 }
 
 function reviewMarkup() {
@@ -431,7 +534,7 @@ function reviewMarkup() {
   const proposals = task.proposals.map(p => proposalMarkup(p)).join('');
   return heading('补全建议与人工确认', '对照原值、建议与商品证据，逐字段决定是否提交。', context(), task.state) +
     scoreMarkup(task.scores?.draft, task.scores?.ai ? '我的改稿预估' : '全部建议预估', task.scores?.confirmed ?
-      '仅应用本轮已确认字段时，预估 ' + task.scores.confirmed.total + ' / 100 分。' : '这是合并全部当前建议的预估。') +
+      '预估仅应用本轮已确认的字段。' : '这是合并全部当前建议的预估。') +
     (task.model ? '<div class="actions">' + badge(task.model) + badge(count + ' / ' + task.proposals.length + ' 已确认') + '</div>' : '') +
     (task.locked && !task.lockOwned ? alert('同一 SKU 已有待核验任务', '当前任务可继续审阅，提交入口暂时关闭。', 'warn') : '') +
     (blocked ? alert('已移除缺证内容', blocked + '。已展示有依据的替代建议，补证后可重新生成。', 'warn') : '') + conflict +
@@ -442,8 +545,26 @@ function reviewMarkup() {
       editable() && task.proposals.length ? button('模拟原值变化', 'simulate-change', { style: 'ghost', disabled: task.locked }) : '');
 }
 
+function mobileListingPreview(preview) {
+  const listing = preview?.listing;
+  if (!listing || !preview.fields.length) return '';
+  const title = String(listing.item_name ?? '');
+  const bullets = Array.isArray(listing.bullet_point) ? listing.bullet_point : [];
+  return '<aside class="mobile-listing" aria-label="手机预览"><header><h3>手机预览</h3><p class="hint">' +
+    (preview.passed ? '按本轮将提交的值合并展示' : '当前改稿预览 · 待处理预检问题') + '</p></header>' +
+    '<div class="phone-content"><span class="phone-caption">商品标题 · ' + [...title].length + ' / ' + esc(task.schema.limits.item_name) +
+    ' 字符</span><strong lang="en" class="phone-title">' + esc(title || '标题未填写') +
+    '</strong><div class="phone-bullets"><span class="phone-caption">商品要点</span>' +
+    (bullets.length ? '<ul lang="en">' + bullets.map(line => '<li>' + esc(line) + '</li>').join('') + '</ul>' : '<p class="hint">暂无五点描述</p>') +
+    (listing.material ? '<p class="hint">商品材质 · <span lang="en">' + esc(listing.material) + '</span></p>' : '') +
+    '</div></div><p class="hint">用于检查窄屏阅读顺序与换行。实际展示随设备与页面变化。</p></aside>';
+}
+
 function executionMarkup() {
   const op = task.operation;
+  const verification = task.verification;
+  const automatic = Boolean(verification?.dueAt);
+  const unknown = op?.state === 'SUBMIT_UNKNOWN';
   const preview = task.preview;
   const short = task.locked && !task.lockOwned;
   const unsaved = !op && preview?.fields.includes('bullet_point') && Boolean(readBulletDraft());
@@ -455,10 +576,11 @@ function executionMarkup() {
     button('停止未发送操作', 'throttle-stop'));
   if (op?.state === 'READY_TO_CONTINUE') operationActions = actions(button('继续提交已确认字段', 'continue-submit', { style: 'primary', disabled: task.writePaused }),
     button('保留现有结果', 'throttle-stop'));
-  if (['ACCEPTED', 'PROCESSING', 'SUBMIT_UNKNOWN'].includes(op?.state)) {
-    operationActions = actions(button('读取并核验', 'verify', { style: 'primary' }),
-      op.state === 'SUBMIT_UNKNOWN' && !task.waitEnded ? button('结束前台等待', 'end-wait') : '',
-      op.state === 'SUBMIT_UNKNOWN' && task.waitEnded ? button('返回工作台', 'new', { style: 'ghost' }) : '');
+  if (verification) {
+    const manual = unknown || !automatic || op.automaticCheckFailed || verificationOffline;
+    operationActions = actions(
+      manual && !verification.paused ? button('重新检查状态', 'verify', { style: 'secondary' }) : '',
+      button('稍后查看', unknown && !task.waitEnded ? 'end-wait' : 'logs', { style: 'ghost' }));
   }
   if (op && operationFinished()) {
     const remaining = unselected.length || op.rows.some(row => row.result !== 'VERIFIED_MATCH');
@@ -466,7 +588,7 @@ function executionMarkup() {
       button('开始新任务', 'new', { style: remaining ? 'ghost' : 'primary' }));
   }
   const checks = !preview ? '<p class="empty">预检会重读原值，并校验已确认字段及候选补丁。</p>' :
-    '<p>' + (preview.passed ? badge('Mock 预检通过', 'ok') : badge('暂不能提交 · 请处理下列问题', 'danger')) +
+    '<p>' + (preview.passed ? badge('预检通过', 'ok') : badge('暂不能提交 · 请处理下列问题', 'danger')) +
     ' <span class="muted">计划执行 ' + preview.fields.length + ' 个字段</span></p>' +
     (preview.passed ? '<div class="submit-review">' + preview.fields.map(field => {
       const proposal = task.proposals.find(item => item.field === field);
@@ -476,36 +598,47 @@ function executionMarkup() {
     (preview.gateField && preview.passed ? '<p class="hint">优先发送并核验' + esc(task.fields[preview.gateField]) + '，再处理其他字段。</p>' : '') +
     (preview.issues.length ? '<ul>' + preview.issues.map(issue => '<li>' + esc(issue.label + ' · ' + issue.text) + '</li>').join('') + '</ul>' : '') +
     (preview.conflicts.length ? '<p class="hint">相关字段确认已撤销，请返回审阅差异。</p>' : '');
-  const results = op ? panel('字段执行与回读', '本次模拟操作 ' + op.id + ' · ' + op.attempts.length + ' 次写尝试 · ' + op.checks + ' 次回读', op.rows.map(row =>
+  const resultRows = op ? [...op.rows].sort((a, b) => Number(a.result === 'VERIFIED_MATCH') - Number(b.result === 'VERIFIED_MATCH')) : [];
+  const results = op ? panel('字段执行与回读', '本次模拟操作 ' + op.id + ' · ' + op.attempts.length + ' 次写尝试 · ' + op.checks + ' 次回读', resultRows.map(row =>
     '<article class="result-row"><div class="line"><h3>' + esc(task.fields[row.field]) + '</h3>' + status(row.result || row.status) + '</div>' +
     values([['提交前', row.before], ['期望值', row.expected], ['回读值', row.actual ?? '尚无回读值']]) +
     '<p>' + esc(row.reason || '等待发送，此字段尚未执行。') + '</p></article>').join('') +
-    '<details><summary>本地 attemptId 与 Mock 回执</summary><ul>' + op.attempts.map(a => '<li><code>' + esc(a.id) + '</code> ' +
+    '<details><summary>发送尝试与回执</summary><ul>' + op.attempts.map(a => '<li><code>' + esc(a.id) + '</code> ' +
       esc(task.fields[a.field]) + ' · ' + esc(labels[a.state] || a.state) + (a.submissionId ? ' · ' + esc(a.submissionId) : '') + '</li>').join('') + '</ul></details>') : '';
   const openIssues = task.issueProgress.some(issue => !['RESOLVED', 'CLEAR', 'KEPT'].includes(issue.state));
-  return heading('执行与结果核验', '每个结果都来自 Mock 写入与后续回读记录。', context(),
+  const pendingCount = op?.rows.filter(row => row.sent &&
+    ['ACCEPTED', 'PROCESSING', 'SUBMIT_UNKNOWN'].includes(row.status)).length ?? 0;
+  const matchingCount = op?.rows.filter(row => row.result === 'VERIFIED_MATCH').length ?? 0;
+  const verificationNotice = !verification ? '' : unknown ?
+    alert(task.waitEnded ? '已结束前台等待 · 任务仍待核验' : '提交结果未知 · SKU 写锁保留',
+      '系统已暂停后续写入。' + (automatic ? '后台将继续有限次数的只读核验，可稍后回来查看。' :
+        verification.paused ? '请恢复授权或访问权限后继续核验。' : '自动核验已结束，可以手动检查状态。'), 'warn') :
+    alert(verification.paused ? '核验需要恢复访问权限' : automatic ? '已受理 · 正在自动核验' : '自动核验等待结束',
+      verification.paused ? '恢复访问权限后可继续读取结果。' :
+        verificationOffline ? '页面暂时无法刷新，可重新检查状态。' :
+          automatic ? '系统正在只读检查字段。可离开此页，稍后从任务日志查看结果。' :
+            '尚未取得最终结果。可稍后点「重新检查状态」。', automatic ? '' : 'warn');
+  return heading('执行与结果核验', '查看本轮发送、回读及仍待处理的字段。', context(),
     task.state === 'COMPLETED' && openIssues ? '本轮已核验 · 仍有问题' : task.state) +
-    (op ? tally([['已核验匹配', op.rows.filter(row => row.result === 'VERIFIED_MATCH').length, 'ok'],
-      ['未发送', op.rows.filter(row => !row.sent && row.status !== 'REJECTED').length],
-      ['仍需修复后才能提交', issueCounts(task.issues)[0], 'danger']]) : '') +
-    (op?.state === 'SUBMIT_UNKNOWN' ? alert(task.waitEnded ? '前台等待已结束，任务仍待核验' : '提交结果未知 · SKU 写锁保留',
-      op.backgroundChecks >= task.backgroundLimit ? '当前无剩余后台核验次数。可以继续手动读取并核对终局证据。' :
-        '系统已停止尚未发出的请求。现在可以只读核验，或离开后再回来。', 'warn') : '') +
+    (op ? tally([['已核验匹配', matchingCount, 'ok'], ['待核验', pendingCount],
+      ['未发送', op.rows.filter(row => !row.sent && row.status !== 'REJECTED').length]]) : '') +
+    verificationNotice +
+    (op?.state === 'RECONCILED' && matchingCount ? alert(matchingCount + ' 个字段已核验匹配',
+      task.state === 'COMPLETED' ? '已核对本轮发送字段的实际值。' : '请查看其他字段的处理结果和下一步。', 'ok') : '') +
     (op?.state === 'THROTTLED' ? alert('模拟限流，写入未执行', '至少等待 1 秒后可恢复本次操作，或停止未发出的请求。', 'warn') : '') +
-    (op?.state === 'ACCEPTED' ? alert('Mock 已受理', '请读取实际值与处理证据。') : '') +
-    (op?.state === 'PROCESSING' ? alert('Mock 仍在处理', '回读可能暂时仍是原值，可以再次核验。') : '') +
     (op?.state === 'READY_TO_CONTINUE' ? alert('优先修复项已核验', '可以继续发送此前人工确认的剩余字段。', 'ok') : '') +
     (short ? alert('同一 SKU 写锁占用', '另一个任务仍在处理或核验。', 'warn') : '') +
-    (task.writePaused ? alert('Mock 写入已暂停', '可以继续预检和只读核验。恢复后可提交。', 'warn') : '') +
+    (task.writePaused ? alert('写入已暂停', '可以继续预检和只读核验。恢复后可提交。', 'warn') : '') +
     (unsaved ? alert('五点有未保存草稿', '请返回人工确认，先校验并保存草稿，或放弃草稿后继续。', 'warn') : '') +
-    (!op ? panel('提交前检查', 'Mock VALIDATION_PREVIEW 与原值比对。', checks) : '') +
-    operationActions +
-    (task.editorialReview ? '<details class="panel"><summary>改后内容复核 · ' + esc(task.editorialReview.verdict) + '</summary><p class="hint">' +
-      esc(task.editorialReview.mode) + '</p><ul>' + task.editorialReview.reasons.map(reason => '<li>' + esc(reason) + '</li>').join('') + '</ul></details>' : '') +
+    (!op ? panel('提交前检查', '', '<div class="preflight-layout"><div>' + checks + operationActions +
+      '</div>' + mobileListingPreview(preview) + '</div>') : operationActions) +
+    (task.editorialReview ? scanDetails('改后内容复核 · ' + esc(task.editorialReview.verdict), '<p class="hint">' +
+      esc(task.editorialReview.mode) + '</p>' + (task.editorialReview.run?.reason ? '<p class="hint">' + esc(task.editorialReview.run.reason) + '</p>' : '') +
+      '<ul>' + task.editorialReview.reasons.map(reason => '<li>' + esc(reason) + '</li>').join('') + '</ul>', { className: 'panel' }) : '') +
     scoreMarkup(task.scores?.current || (!op ? task.scores?.confirmed : null), task.scores?.current ?
-      operationFinished() ? '最新 Mock 回读' : '回读快照 · 待最终核验' : '已确认字段预估',
+      operationFinished() ? '最新回读' : '回读快照 · 待最终核验' : '已确认字段预估',
       task.scores?.current && !operationFinished() ? '回读快照已评分，字段是否生效以核验状态为准。' : '') +
-    results + (op ? '<details class="panel"><summary>查看问题处理结果</summary>' + issueBoard(true) + '</details>' : '') +
+    results + (op ? scanDetails('问题处理结果', issueBoard(true), { className: 'panel' }) : '') +
     (unselected.length ? panel('本轮未提交', '这些建议未进入本轮有效提交集合。',
       '<ul>' + unselected.map(proposal => '<li>' + esc(task.fields[proposal.field]) + '</li>').join('') + '</ul>') : '') +
     panel('审计记录', '', sessionTiming() + trace());
@@ -522,6 +655,7 @@ function render(focus = false) {
   if (!workspace) return;
   navigation.innerHTML = navigationMarkup();
   document.querySelector('.workspace').classList.toggle('admin-surface', surface !== 'seller');
+  document.querySelector('.workspace').classList.toggle('system-surface', surface === 'system');
   for (const control of document.querySelectorAll('.mode-switch button')) {
     if (control.dataset.id === surface) control.setAttribute('aria-current', 'page');
     else control.removeAttribute('aria-current');
@@ -529,7 +663,7 @@ function render(focus = false) {
   view.innerHTML = surface !== 'seller' ? adminMarkup(surface) : showLogs ?
     heading('任务日志', '按任务恢复之前的工作，或检查字段级操作。') + logMarkup() :
     task ? [diagMarkup, factsMarkup, reviewMarkup, executionMarkup][step]() : createMarkup();
-  const editing = view.querySelector('.bullet-editor[open] #bullet-form');
+  const editing = view.querySelector('#bullet-form');
   if (editing) updateBulletDraft(editing, false);
   content.setAttribute('aria-busy', String(busy));
   if (focus) {
@@ -562,6 +696,7 @@ function rememberTask() {
 
 async function change(action, data = {}) {
   task = await request('/tasks/' + task.id + '/' + action, data);
+  verificationOffline = false;
   rememberTask();
   if (action === 'generate') step = 2;
   if (['adopt', 'preview', 'submit', 'verify', 'end-wait', 'throttle-resume', 'throttle-stop'].includes(action)) step = 3;
@@ -590,20 +725,39 @@ async function transact(fn) {
     if (!changed && focused) {
       const selector = focused.confirm ? '[data-confirm="' + CSS.escape(focused.confirm) + '"]' :
         focused.action ? '[data-action="' + CSS.escape(focused.action) + '"]' : '';
-      if (focused.action === 'open-issue' && activeIssue) document.querySelector('.problem-editor')?.focus();
-      else if (selector) document.querySelector(selector)?.focus();
+      if (selector && !['open-issue', 'show-issue', 'focus-issue', 'reference-edit'].includes(focused.action)) document.querySelector(selector)?.focus();
     }
   }
+}
+
+function focusIssueEditor() {
+  const editor = document.querySelector('.problem-editor');
+  if (!editor) return;
+  const row = editor.querySelector('.bullet-row');
+  (row?.querySelector('textarea') ?? editor).focus({ preventScroll: true });
+  (row ?? editor).scrollIntoView({ block: 'start', inline: 'nearest' });
 }
 
 document.addEventListener('click', event => {
   const target = event.target.closest('button[data-action]');
   if (!target || busy) return;
   const { action, id } = target.dataset;
+  if (action === 'bullet-choice' || action === 'bullet-original') {
+    const form = target.closest('#bullet-form');
+    const proposal = task.proposals.find(p => p.field === 'bullet_point');
+    const controls = [...form.querySelectorAll('textarea')];
+    if (action === 'bullet-original') controls.forEach((control, i) => { control.value = proposal.before?.[i] ?? ''; });
+    else {
+      const [source, position] = id.split(':');
+      controls[position].value = (source === 'before' ? proposal.before : task.bulletOriginal ?? proposal.value)[position];
+    }
+    updateBulletDraft(form);
+    return;
+  }
   if (action === 'discard-draft') {
     saveBulletDraft(null);
     render();
-    document.querySelector('.bullet-editor > summary')?.focus();
+    document.querySelector('#bullet-form textarea')?.focus();
     return;
   }
   if (action === 'reference-edit') {
@@ -637,7 +791,12 @@ document.addEventListener('click', event => {
         const current = proposal.value.join('\n');
         const lines = (draft?.value ?? current).split('\n');
         const included = lines.some(line => line.trim() === option.value);
-        if (!included) saveBulletDraft({ id: task.id, base: draft?.base ?? current, value: [option.value, ...lines].join('\n') });
+        if (!included) {
+          const position = proposal.value.indexOf(option.value);
+          const index = position >= 0 ? position : Math.min(lines.length, 4);
+          lines[index] = option.value;
+          saveBulletDraft({ id: task.id, base: draft?.base ?? current, value: lines.join('\n') });
+        }
         displayNotice(included ? '有据表达已在五点中。可调整顺序后保存。' : '已带入自家有据表达，请检查五点并保存。', 'ok');
       }
       opened = true;
@@ -645,21 +804,27 @@ document.addEventListener('click', event => {
       if (!opened) return;
       const editor = document.querySelector('.bullet-editor');
       if (reference.field === 'bullet_point' && editor) {
-        editor.open = true;
-        updateBulletDraft(editor.querySelector('form'), false);
-        editor.querySelector('textarea').focus();
+        if (activeIssue) focusIssueEditor();
+        else {
+          const row = editor.querySelector('.bullet-row');
+          row?.querySelector('textarea')?.focus({ preventScroll: true });
+          row?.scrollIntoView({ block: 'start' });
+        }
       } else document.querySelector('[data-review-field="' + CSS.escape(reference.field) + '"]')?.focus();
     });
     return;
   }
-  if (action === 'open-issue' || action === 'show-issue') {
+  if (['open-issue', 'show-issue', 'focus-issue'].includes(action)) {
     transact(async () => {
       const issue = task.issueProgress.find(item => item.id === id);
-      const opening = step !== 0 || activeIssue !== id;
-      if (opening && !issue.choice) await change('begin-repair', { issueId: id });
+      const opening = action === 'focus-issue' || step !== 0 || activeIssue !== id;
+      if (opening && !issue.choice && (action !== 'focus-issue' || !task.scope.includes(issue.field))) await change('begin-repair', { issueId: id });
       activeIssue = opening ? id : '';
       step = 0;
       editUrl();
+    }).then(() => {
+      if (activeIssue === id) focusIssueEditor();
+      else document.querySelector('#issue-' + CSS.escape(id) + ' button[data-action="open-issue"]')?.focus({ preventScroll: true });
     });
     return;
   }
@@ -677,18 +842,20 @@ document.addEventListener('click', event => {
     return;
   }
   if (action === 'logs') {
-    showLogs = !showLogs;
-    displayNotice();
-    render(true);
+    transact(async () => {
+      if (!showLogs) workspace.tasks = (await request('/workspace')).tasks;
+      showLogs = !showLogs;
+    }).then(() => view.querySelector('h1')?.focus());
     return;
   }
   if (action === 'preset') {
     const preset = workspace.scenarioPresets.find(item => item.id === id);
     const sample = workspace.catalog.find(item => item.sku === preset.sku);
-    Object.assign(draft, { preset: id, scenario: id, selectedSku: sample.sku, identifier: sample[draft.identifierType],
+    const scenario = preset.scenario ?? id;
+    Object.assign(draft, { preset: id, scenario, selectedSku: sample.sku, identifier: sample[draft.identifierType],
       objective: preset.objective ?? 'improve', analysisMode: preset.analysisMode ?? 'own', competitorAsin: null,
-      scope: Object.keys(workspace.fields), resetScenario: true });
-    displayNotice('已选择「' + preset.label + '」，创建时将使用对应的 Mock 初始快照。', 'ok');
+      scope: scenario === 'content' ? ['item_name', 'bullet_point'] : Object.keys(workspace.fields), resetScenario: true });
+    displayNotice();
     render();
     document.querySelector('[data-action=preset][data-id="' + CSS.escape(id) + '"]')?.focus();
     return;
@@ -704,10 +871,11 @@ document.addEventListener('click', event => {
   }
   transact(async () => {
     if (action === 'task') {
+      const summary = workspace.tasks.find(item => item.id === id);
       task = await request('/tasks/' + id);
-      activeIssue = '';
+      activeIssue = summary?.step === 0 && summary.queue === 'action' ? priorityIssue()?.id ?? '' : '';
       surface = 'seller';
-      step = defaultStep(task);
+      step = summary?.step ?? defaultStep(task);
       showLogs = false;
       editUrl();
     } else if (action === 'reset') {
@@ -728,6 +896,11 @@ document.addEventListener('click', event => {
       const payload = action === 'adopt' ? { fields: selectedRecommendations(), revision: task.revision } : action === 'fact' ? { id: 'F-04', confirmed: id === 'yes' } :
         action === 'submit' ? { revision: task.revision } : {};
       await change(action, payload);
+      if (action === 'end-wait') {
+        workspace.tasks = (await request('/workspace')).tasks;
+        showLogs = true;
+        focusReviewField = '';
+      }
       if (action === 'fact' && id === 'yes' && step === 0 && activeIssue) {
         await change('generate', { field: 'material' });
         step = 0;
@@ -761,10 +934,10 @@ document.addEventListener('submit', event => {
     const reason = new FormData(event.target).get('reason');
     transact(() => change('issue-decision', { issueId: event.target.dataset.issue, kind: event.submitter?.value, reason }));
   } else if (event.target.id === 'bullet-form') {
-    const value = new FormData(event.target).get('lines');
+    const lines = bulletInputs(event.target).map(control => control.value.trim()).filter(Boolean);
     const restore = event.submitter?.name === 'restore';
     transact(async () => {
-      await change('edit-bullets', { revision: task.revision, lines: value.split('\n').map(line => line.trim()).filter(Boolean), restore });
+      await change('edit-bullets', { revision: task.revision, lines, restore });
       saveBulletDraft(null);
       displayNotice(restore ? '已恢复 AI 五点建议。' : '有据改稿已保存，请核对评分并确认五点。', 'ok');
     });
@@ -785,21 +958,54 @@ function saveBulletDraft(draftValue) {
   } catch { /* Session editing remains available if browser storage is unavailable. */ }
 }
 
+const bulletInputs = form => [...form.querySelectorAll('textarea[name="line"]')];
+
 function updateBulletDraft(form, persist = true) {
-  const value = form.elements.lines.value;
+  const controls = bulletInputs(form);
+  const value = controls.map(control => control.value).join('\n');
   const current = task.proposals.find(item => item.field === 'bullet_point').value.join('\n');
-  const dirty = value !== current;
+  const lines = controls.map(control => control.value.trim()).filter(Boolean);
+  const dirty = lines.join('\n') !== current;
   if (persist) saveBulletDraft(dirty ? { id: task.id, base: bulletDraft?.base ?? current, value } : null);
-  const lines = value.split('\n').map(line => line.trim()).filter(Boolean);
-  const missing = lines.map((line, index) => task.bulletOptions.some(option => option.value === line) ? null : index + 1).filter(Boolean);
-  form.querySelector('#bullet-feedback').textContent = missing.length ? '第 ' + missing.join('、') + ' 行未匹配已确认的商品证据。可从有据卖点中替换。' :
-    !lines.length || lines.length > 5 || new Set(lines).size !== lines.length ? '请保留 1 至 5 条不重复的五点。' :
-    dirty ? '各行均有依据。保存后查看改稿分数。' : '当前内容已保存，可以确认。';
-  document.querySelector('[data-confirm="bullet_point"]').disabled = dirty;
+  const feedback = form.querySelector('#bullet-feedback');
+  const save = form.querySelector('[data-bullet-save]');
+  save.disabled = true;
+  feedback.textContent = '正在检查每条改稿…';
+  for (const row of form.querySelectorAll('[data-bullet-status]')) row.textContent = '';
+  const confirm = document.querySelector('[data-confirm="bullet_point"]');
+  if (confirm) confirm.disabled = dirty;
   const preview = document.querySelector('[data-action="preview"]');
   if (preview) preview.disabled = dirty || !Object.keys(task.confirmations).length || (task.locked && !task.lockOwned);
   const adopt = document.querySelector('[data-action="adopt"]');
   if (adopt) adopt.disabled = !canAdopt();
+  clearTimeout(bulletPreviewTimer);
+  const taskId = task.id;
+  const revision = task.revision;
+  const currentInput = () => form.isConnected && task?.id === taskId && task.revision === revision &&
+    controls.map(control => control.value).join('\n') === value;
+  bulletPreviewTimer = setTimeout(async () => {
+    if (!currentInput()) return;
+    try {
+      const result = await request('/tasks/' + taskId + '/preview-bullets', { revision, lines });
+      if (!currentInput()) return;
+      let index = 0;
+      for (const control of controls) {
+        const cell = control.closest('.bullet-row').querySelector('[data-bullet-status]');
+        if (!control.value.trim()) { cell.textContent = '留空'; continue; }
+        const row = result.rows[index++];
+        const fact = task.facts.find(fact => fact.id === row.factId);
+        cell.innerHTML = badge(row.status === 'supported' ? '有据 · ' + fact.name : row.status === 'retained' ?
+          '保留原句 · 无新增声明' : '缺少依据', row.status === 'supported' ? 'ok' : row.status === 'unsupported' ? 'warn' : '');
+      }
+      save.disabled = !dirty || !result.valid || !result.changed;
+      feedback.textContent = !result.valid ? '请删除缺证或重复内容，保留 1 至 5 条可用文案。' :
+        !result.changed ? '与 Listing 原文一致。改动至少一条后可保存。' :
+        '仅改五点 · 有据条目 ' + result.evidenceBefore + ' → ' + result.evidenceAfter + '。' +
+        (dirty ? '草稿尚未用于提交。' : '当前版本已保存。');
+    } catch (error) {
+      if (currentInput()) feedback.textContent = error.message;
+    }
+  }, 250);
 }
 
 document.addEventListener('input', event => {
@@ -808,6 +1014,11 @@ document.addEventListener('input', event => {
 
 document.addEventListener('change', event => {
   const control = event.target;
+  if (control.id === 'title-choice') {
+    transact(() => change('edit-title', { choice: control.value, revision: task.revision }))
+      .then(() => document.querySelector('#title-choice')?.focus());
+    return;
+  }
   if (control.hasAttribute('data-recommend')) {
     const omitted = omittedRecommendations.get(task.id) ?? new Set();
     if (control.checked) omitted.delete(control.value);
@@ -832,6 +1043,7 @@ document.addEventListener('change', event => {
     draft.preset = '';
     form.elements.resetScenario.checked = false;
     for (const option of document.querySelectorAll('[data-action=preset]')) option.setAttribute('aria-pressed', 'false');
+    document.querySelector('.preset-description')?.remove();
   }
   if (control.name === 'objective') {
     const scope = form.querySelector('#scope-fields');
@@ -855,6 +1067,10 @@ async function restore() {
   inspectedTask = surface === 'system' && workspace.tasks.some(item => item.id === query.get('inspect')) ? query.get('inspect') : '';
   workflowStage = surface === 'system' && workflowStages.some(item => item.id === query.get('stage')) ? query.get('stage') : '';
   if (surface === 'system') adminTab = tabs.some(([key]) => key === query.get('settings')) ? query.get('settings') : 'workflow';
+  if (surface === 'system' && adminTab === 'knowledge') {
+    directoryTab = ['evidence', 'snapshots', 'references'].includes(query.get('directory')) ? query.get('directory') : 'products';
+    referenceCategory = query.get('category') === '箱包' ? '箱包' : '服装';
+  }
   const id = query.get('task');
   task = id ? await request('/tasks/' + id) : null;
   activeIssue = task?.issueProgress.some(issue => issue.id === query.get('issue')) ? query.get('issue') : '';
@@ -875,17 +1091,41 @@ function start() {
 }
 window.addEventListener('DOMContentLoaded', start);
 
+let refreshingVerification = false;
 setInterval(async () => {
-  if (busy || surface !== 'seller' || showLogs || step !== 3 || task?.state !== 'SUBMIT_UNKNOWN') return;
-  const id = task.id;
+  if (busy || refreshingVerification || surface !== 'seller') return;
+  const viewingQueue = showLogs && workspace?.tasks.some(item => item.queue === 'waiting');
+  const viewingResult = !showLogs && step === 3 && task?.verification;
+  if (!viewingQueue && !viewingResult) return;
+  const displayed = task;
+  refreshingVerification = true;
   try {
-    const fresh = await request('/tasks/' + id);
-    if (!busy && task?.id === id && task.operation.checks !== fresh.operation.checks) {
+    if (viewingQueue) {
+      const { tasks } = await request('/workspace');
+      if (!busy && surface === 'seller' && showLogs && JSON.stringify(tasks) !== JSON.stringify(workspace.tasks)) {
+        workspace.tasks = tasks;
+        const focused = document.activeElement?.dataset;
+        render();
+        if (focused?.action === 'task') document.querySelector('[data-action="task"][data-id="' + CSS.escape(focused.id) + '"]')?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    const fresh = await request('/tasks/' + displayed.id);
+    if (!busy && task === displayed && surface === 'seller' && !showLogs && step === 3 &&
+        (verificationOffline || displayed.state !== fresh.state || displayed.operation.checks !== fresh.operation?.checks ||
+          displayed.verification.dueAt !== fresh.verification?.dueAt)) {
       task = fresh;
+      verificationOffline = false;
       rememberTask();
+      if (fresh.state === 'COMPLETED') displayNotice('模拟写入已完成字段核验。', 'ok');
       render();
     }
   } catch {
-    // The manual verification action surfaces connection errors.
+    if (viewingResult && !busy && task === displayed && !verificationOffline) {
+      verificationOffline = true;
+      render();
+    }
+  } finally {
+    refreshingVerification = false;
   }
-}, 3000);
+}, 1200);

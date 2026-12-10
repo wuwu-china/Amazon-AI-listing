@@ -4,7 +4,7 @@ export { product } from './catalog.mjs';
 
 export const fields = { item_name: '商品标题', bullet_point: '五点描述', material: '商品材质' };
 export const scenarios = {
-  normal: '正常闭环', content: '服装文案优化', missing: '商品事实不足', 'wrong-variant': '错 SKU 证据',
+  normal: '正常闭环', content: '已有 Listing 文案优化', missing: '商品事实不足', 'wrong-variant': '错 SKU 证据',
   'diagnose-only': '登机箱仅诊断',
   conflict: '提交前原值变化', 'read-failure': 'Listing 读取失败', unknown: '提交结果未知',
   delay: '延迟生效', partial: '部分成功', reject: '明确拒绝',
@@ -15,12 +15,13 @@ export const seedEvidence = {
   'E-03': { id: 'E-03', name: '合成包装清单', kind: '包装清单', locator: 'NW-20 / 包装明细 / 第 1 行',
     excerpt: 'One suitcase per carton.', sku: product.sku },
 };
+export const titleLimit = 75;
 export const schema = {
   version: 'LUGGAGE / US / Mock 投影 v0.1',
   required: ['item_name', 'material', 'batteries_required'],
   conditional: { if: 'batteries_required', equals: true, then: 'batteries_included' },
   enums: { batteries_required: [true, false], batteries_included: [true, false] },
-  limits: { item_name: 200, bullet_point: 5 },
+  limits: { item_name: titleLimit, bullet_point: 5 },
 };
 const ruleNames = { ...fields, batteries_required: '是否需要电池', batteries_included: '是否包含电池' };
 const own = (object, key) => Object.hasOwn(object, key);
@@ -28,6 +29,14 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const copy = structuredClone;
 const now = () => new Date().toISOString();
 const resolution = new Set(['NOT_EXECUTED', 'REJECTED', 'RECONCILED']);
+const functionWords = new Set('a an the and or but nor for to of in on by at from with as into over under'.split(' '));
+const titleWords = title => String(title ?? '').toLowerCase().match(/[a-z0-9]+(?:-[a-z0-9]+)*/g) ?? [];
+const repeatedTitleWords = title => {
+  const words = titleWords(title);
+  return [...new Set(words)].filter(word => !functionWords.has(word) && words.filter(token => token === word).length > 2);
+};
+const restrictedBullet = /\b(?:eco[\s-]+friendly|environmentally friendly|ecologically friendly|anti[\s-]?(?:microbial|bacterial))\b/i;
+const evidenceClaim = /\b(?:water[\s-]?proof|upf|certified|water[\s-]?resistant|scratch[\s-]?proof)\b/i;
 
 export class DemoError extends Error {
   constructor(message, status = 409) {
@@ -85,13 +94,21 @@ export function validateListing(values, rules = schema) {
   for (const [field, allowed] of Object.entries(rules.enums)) {
     if (!missing(values[field]) && !allowed.includes(values[field])) add(field, 'ENUM', '取值不在允许列表内');
   }
-  if (typeof values.item_name !== 'string' || values.item_name.length > rules.limits.item_name || /[<>]/.test(values.item_name)) {
-    if (!missing(values.item_name)) add('item_name', 'FORMAT', '标题格式或长度超出 Mock 投影限制');
+  if (!missing(values.item_name)) {
+    if (typeof values.item_name !== 'string' || /[<>!$?_{}^¬¦]/.test(values.item_name)) add('item_name', 'FORMAT', '标题格式或字符不符合本次检查规则');
+    if (typeof values.item_name === 'string' && [...values.item_name].length > rules.limits.item_name) {
+      add('item_name', 'TITLE_LENGTH', '标题最多 ' + rules.limits.item_name + ' 字符，含空格');
+    }
+    const duplicates = repeatedTitleWords(values.item_name);
+    if (duplicates.length) add('item_name', 'TITLE_REPEAT', '以下词重复超过两次：' + duplicates.join('、'));
   }
   if (values.bullet_point != null && (!Array.isArray(values.bullet_point) ||
       values.bullet_point.length > rules.limits.bullet_point ||
       values.bullet_point.some(item => typeof item !== 'string' || !item.trim() || /[<>]/.test(item)))) {
     add('bullet_point', 'FORMAT', '五点格式无效');
+  }
+  if (Array.isArray(values.bullet_point) && values.bullet_point.some(line => typeof line === 'string' && restrictedBullet.test(line))) {
+    add('bullet_point', 'BULLET_POLICY', '五点含平台限制声明，请移除后再提交');
   }
   return issues;
 }
@@ -118,7 +135,7 @@ function entries(task) {
 
 export function grounded(task, proposal) {
   if (!proposal) return false;
-  const expected = proposal.id === 'bullets-manual' ? manualBullets(task, proposal.value) :
+  const expected = proposal.id === 'bullets-manual' ? manualBullets(task, proposal.value, proposal.before) :
     entries(task).find(candidate => candidate.id === proposal.id);
   return Boolean(expected && same([expected.field, expected.value, expected.factIds],
     [proposal.field, proposal.value, proposal.factIds]) && expected.factIds.every(id => confirmedFact(task, id)));
@@ -131,26 +148,49 @@ function confirmedFact(task, id) {
 }
 
 function bulletOptions(task) {
-  const fromAI = entries(task).filter(p => p.field === 'bullet_point' && grounded(task, p))
+  const scoped = task.scope.includes('bullet_point') ? task : { ...task, scope: ['bullet_point'] };
+  const fromAI = entries(scoped).filter(p => p.field === 'bullet_point' && grounded(scoped, p))
     .flatMap(p => p.value.map((value, i) => [value, { value, factId: p.factIds[i] }]));
   const extra = [['F-01', productFor(task).identityFact], ['F-02', confirmedFact(task, 'F-02')?.value],
     ['F-05', confirmedFact(task, 'F-05')?.value]].filter(([id, value]) => value && confirmedFact(task, id))
     .map(([factId, value]) => [value, { value, factId }]);
+  const fit = confirmedFact(task, 'F-08')?.value.match(/^Garment measurements for size ([\w-]+): (\d+) cm body length, (\d+) cm garment chest circumference$/);
+  if (fit) extra.push(['fit-friendly', { factId: 'F-08',
+    value: 'Size ' + fit[1] + ' measures ' + fit[2] + ' cm in body length and ' + fit[3] + ' cm around the chest (garment measurements).' }]);
   return [...new Map([...fromAI, ...extra]).values()];
 }
 
-function manualBullets(task, value) {
+const normalizedBullet = line => line.trim().replace(/\s+/g, ' ').replace(/[.!]$/, '').toLowerCase();
+
+function assessBulletLines(task, lines, before) {
+  const options = new Map(bulletOptions(task).map(option => [normalizedBullet(option.value), option.factId]));
+  const existing = Array.isArray(before) ? before : [];
+  return lines.map(line => {
+    if (typeof line !== 'string') return { status: 'unsupported' };
+    if (restrictedBullet.test(line)) return { status: 'unsupported' };
+    const factId = options.get(normalizedBullet(line));
+    if (factId) return { status: 'supported', factId };
+    if (existing.includes(line) && !evidenceClaim.test(line) &&
+      !task.claimTerms?.some(term => line.toLowerCase().includes(term))) return { status: 'retained' };
+    return { status: 'unsupported' };
+  });
+}
+
+function manualBullets(task, value, before) {
   const max = mockAmazon.getProductTypeSchema(task).limits.bullet_point;
-  if (!Array.isArray(value) || !value.length || value.length > max || new Set(value).size !== value.length) return null;
-  const options = bulletOptions(task);
-  const matches = value.map(line => options.find(option => option.value === line));
-  return matches.every(Boolean) ? { id: 'bullets-manual', field: 'bullet_point', value, factIds: matches.map(match => match.factId) } : null;
+  if (!Array.isArray(value) || !value.length || value.length > max ||
+      !value.every(line => typeof line === 'string' && line.trim() && line.length <= 280) ||
+      new Set(value.map(normalizedBullet)).size !== value.length) return null;
+  const rows = assessBulletLines(task, value, before);
+  return rows.every(row => row.status !== 'unsupported') ?
+    { id: 'bullets-manual', field: 'bullet_point', value, factIds: rows.map(row => row.factId).filter(Boolean) } : null;
 }
 
 export function availableChoices(task) {
   const completed = new Set([...task.archived, task.operation].filter(Boolean)
     .flatMap(operation => operation.rows.filter(row => row.result === 'VERIFIED_MATCH').map(row => row.field)));
   return entries(task).filter(candidate => !completed.has(candidate.field) &&
+    !(candidate.id === 'bullets-evidence' && productFor(task).category === '服装') &&
     grounded(task, candidate) && !same(candidate.value, task.listing[candidate.field]));
 }
 
@@ -171,20 +211,32 @@ export function configurePolicy(workspace, input) {
 function diagnose(workspace, task) {
   const issues = mockAmazon.preview(task.listing, task);
   const bullets = task.listing.bullet_point;
-  if (Array.isArray(bullets) && /waterproof/i.test(bullets.join(' '))) {
-    issues.push({ field: 'bullet_point', label: fields.bullet_point, rule: 'UNSUPPORTED_CLAIM',
-      text: '现有 Waterproof 声明缺少独立证据，应移除或补证。' });
-  }
-  const text = [task.listing.item_name, ...(Array.isArray(bullets) ? bullets : [])].map(value => String(value ?? '').toLowerCase());
-  for (const term of runtimePolicy(workspace).claimTerms.filter(term => term !== 'waterproof')) {
-    if (text.some(value => value.includes(term))) {
-      const field = text[0]?.includes(term) ? 'item_name' : 'bullet_point';
+  task.claimTerms = runtimePolicy(workspace).claimTerms;
+  for (const [field, lines] of [['item_name', [task.listing.item_name]], ['bullet_point', Array.isArray(bullets) ? bullets : []]]) {
+    const text = lines.map(value => String(value ?? ''));
+    const terms = [...new Set(text.flatMap(line => [...line.matchAll(new RegExp(evidenceClaim.source, 'gi'))]
+      .map(match => match[0].toLowerCase())))];
+    if (terms.length) issues.push({ field, label: fields[field], rule: 'UNSUPPORTED_CLAIM',
+      text: '现有声明「' + terms.join('、') + '」缺少独立证据，应移除或补证。' });
+    for (const term of task.claimTerms.filter(term => !terms.includes(term) && text.some(line => line.toLowerCase().includes(term)))) {
       issues.push({ field, label: fields[field], rule: 'UNSUPPORTED_CLAIM', text: '命中自定义风险短语「' + term + '」，请核对声明依据。' });
     }
+    if (text.some(line => /\b(?:durable|premium)\b/i.test(line))) issues.push({ field, label: fields[field], rule: 'QUALITY',
+      text: '「durable」或「premium」表达较泛，可改写为有依据的具体特点。' });
   }
   if (task.listing.item_name === productFor(task).currentTitle) {
     issues.push({ field: 'item_name', label: fields.item_name, rule: 'QUALITY',
-      text: '标题可补充规格表中已确认的型号和尺寸。' });
+      text: '标题还可以写清商品类型和规格，让买家更快判断是不是需要的款式。' });
+  }
+  if (Array.isArray(bullets) && bullets.length > 1) {
+    const covered = new Set(assessBulletLines(task, bullets, []).map(row => row.factId));
+    const gaps = [['F-08', '成衣平量尺码'], ['F-03', '具体设计'], ['F-06', '适用场景']]
+      .filter(([id]) => {
+        const fact = confirmedFact(task, id);
+        return fact && !covered.has(id);
+      }).map(([, label]) => label);
+    if (gaps.length) issues.push({ field: 'bullet_point', label: fields.bullet_point, rule: 'QUALITY',
+      text: '五点已有内容，建议优先写清' + gaps.join('、') + '，方便买家判断是否适合自己。' });
   }
   return issues;
 }
@@ -391,7 +443,7 @@ function invokeAmazon(workspace, task, id, call, scope, profileId) {
 }
 
 function requireWriteEnabled(workspace) {
-  requireValue(!workspace.amazon?.writePaused, 'Amazon 接口管理已暂停 Mock 写入。可继续只读核验。');
+  requireValue(!workspace.amazon?.writePaused, '接口管理已暂停写入。可继续只读核验。');
 }
 
 export function probeAmazon(workspace, task) {
@@ -433,7 +485,7 @@ export function createTask(workspace, data) {
   const item = findProduct(task.identifier, identifierType);
   if (data.competitorAsin) {
     const reference = competitorCatalog.find(entry => entry.asin === data.competitorAsin);
-    requireValue(item && reference?.type === item.type, '请选择与自有商品类型一致的 Mock 竞品。', 400);
+    requireValue(item && reference?.type === item.type, '请选择与自有商品类型一致的竞品。', 400);
     task.competitor = copy(reference);
   }
   if (item && data.resetScenario === true) resetListing(workspace, item.sku, scenario);
@@ -484,7 +536,7 @@ function bindAndRead(workspace, task) {
     invokeAmazon(workspace, task, 'schema', () => mockAmazon.getProductTypeSchema(task), '读取 ' + item.type);
     addListing(workspace, task, values);
     task.state = task.objective === 'diagnose' ? 'COMPLETED' : 'NEED_INFO';
-    log(task, 'Mock Listing 与 Schema 已读取。');
+    log(task, '已读取 Listing 和类目规则。');
   } catch (error) {
     task.state = 'READ_FAILED';
     log(task, error.message);
@@ -493,7 +545,7 @@ function bindAndRead(workspace, task) {
 
 function editable(task) {
   requireValue(task.bound && task.objective === 'improve', '此任务没有可编辑字段。');
-  requireValue(task.access === 'granted', task.access === 'expired' ? 'Mock 授权已失效。' : '当前权限不允许修改。');
+  requireValue(task.access === 'granted', task.access === 'expired' ? '店铺授权已失效。' : '当前权限不允许修改。');
   requireValue(!task.operation || resolution.has(task.operation.state), '当前操作待处理，请在执行页处理。');
 }
 
@@ -512,30 +564,85 @@ function composed(values, proposals) {
   return { ...values, ...Object.fromEntries(proposals.map(p => [p.field, p.value])) };
 }
 
-function scoreListing(task, listing) {
-  const issues = mockAmazon.preview(listing, task);
+function identifiesProduct(title, item) {
+  const words = title.toLowerCase().replace(/\bt[\s-]?shirt\b/g, 'tshirt').replace(/\bcarry[\s-]?on\b/g, 'carryon')
+    .replace(/”/g, '"').replace(/-/g, ' ');
+  const tokens = new Set(titleWords(words));
+  const types = { SHIRT: ['tshirt', 'tee'], PANTS: ['pants', 'trousers'], DRESS: ['dress'],
+    HANDBAG: ['tote'], LUGGAGE: ['suitcase', 'luggage'] };
+  if (!types[item.type]?.some(type => tokens.has(type))) return false;
+  if (item.type === 'HANDBAG') return true;
+  if (item.type === 'LUGGAGE') {
+    const inches = [...words.matchAll(/\b(\d+(?:\.\d+)?)\s*(?:inches|inch|in\b|")/g)].map(match => match[1]);
+    const expected = item.identityFact.match(/^\d+/)?.[0];
+    return inches.length > 0 && inches.every(size => size === expected);
+  }
+  const aliases = { small: 's', medium: 'm', large: 'l' };
+  const sizes = [...words.matchAll(/\bsize\s+(\w+)\b/g)].map(match => aliases[match[1]] ?? match[1]);
+  return sizes.length > 0 && sizes.every(size => size === item.variant.split(' ')[0].toLowerCase());
+}
+
+export function scoreListing(task, listing) {
+  const issues = mockAmazon.preview(listing, task).filter(issue => !['item_name', 'bullet_point'].includes(issue.field));
   const normalize = value => String(value ?? '').trim().toLowerCase();
   const item = productFor(task);
   const fact = id => confirmedFact(task, id);
   const matches = (value, id) => Boolean(fact(id) && normalize(value) === normalize(fact(id).value));
-  const title = [item.title, item.title + ', ' + fact('F-02')?.value];
-  const modelTitle = Boolean(fact('F-01') && (normalize(listing.item_name) === normalize(title[0]) ||
-    fact('F-02') && normalize(listing.item_name) === normalize(title[1])));
+  const title = typeof listing.item_name === 'string' ? listing.item_name : '';
+  const excessiveWords = repeatedTitleWords(title);
   const bullets = Array.isArray(listing.bullet_point) ? listing.bullet_point : [];
-  const supported = bullets.filter(bullet => ['F-02', 'F-03', 'F-05', 'F-06', 'F-07', 'F-08'].some(id => matches(bullet, id)) ||
-    Boolean(fact('F-01') && normalize(bullet) === normalize(item.identityFact)) ||
-    Boolean(fact('F-04') && normalize(bullet) === normalize('Material: ' + fact('F-04').value)));
-  const groundedMaterial = matches(listing.material, 'F-04');
-  const coverage = ['F-03', 'F-06', 'F-07'].filter(id => bullets.some(bullet => matches(bullet, id))).length;
+  const validBullets = bullets.length > 0 && bullets.length <= 5 && bullets.every(line => typeof line === 'string' && line.trim());
+  const bulletFacts = assessBulletLines(task, bullets, []);
+  const supported = bulletFacts.filter(row => row.status === 'supported');
+  const covered = id => supported.some(row => row.factId === id);
+  const row = (label, checks) => ({
+    label, max: checks.length, points: checks.filter(([, passed]) => passed).length,
+    checks: checks.map(([name, passed, field, factIds = [], rule]) => ({ name, passed: Boolean(passed), field, factIds, rule })),
+  });
   const rows = [
-    { label: '类目规则', max: 35, points: Math.max(0, 35 - issues.length * 15), detail: issues.length + ' 项 Mock Schema 问题' },
-    { label: '事实可追溯', max: 35, points: (modelTitle ? 10 : 0) + (groundedMaterial ? 10 : 0) +
-      (bullets.length ? Math.round(15 * supported.length / bullets.length) : 0),
-    detail: supported.length + '/' + bullets.length + ' 条五点可追溯；材质' + (groundedMaterial ? '有已确认依据' : '尚无已确认依据') },
-    { label: '买家信息覆盖', max: 30, points: (modelTitle ? 9 : 0) + coverage * 7,
-      detail: (modelTitle ? '标题有可核对的商品规格' : '标题缺少可核对的商品规格') + '；特点、场景、对象覆盖 ' + coverage + '/3' },
+    row('类目属性', [
+      ['必填与条件必填齐全', !issues.some(issue => issue.rule !== 'ENUM'), 'material', ['F-04'], 'schema'],
+      ['已填写的枚举取值有效', !issues.some(issue => issue.rule === 'ENUM'), null, [], 'schema'],
+    ]),
+    row('商品标题', [
+      ['标题非空且不超过 ' + titleLimit + ' 字符（' + [...title].length + ' 字符）',
+        Boolean(title.trim()) && [...title].length <= titleLimit, 'item_name', [], 'title'],
+      ['实义词未重复超过两次' + (excessiveWords.length ? '（' + excessiveWords.join('、') + '）' : ''),
+        titleWords(title).length > 0 && !excessiveWords.length, 'item_name', [], 'title'],
+      ['能识别已确认的商品类型与规格', fact('F-01') && identifiesProduct(title, item), 'item_name', ['F-01'], 'title'],
+    ]),
+    row('五点描述', [
+      ['有 3–5 条可用描述（' + bullets.length + ' 条）', validBullets && bullets.length >= 3 &&
+        !bullets.some(line => restrictedBullet.test(line)), 'bullet_point', [], 'bullets'],
+      ['没有重复条目', validBullets && new Set(bullets.map(normalizedBullet)).size === bullets.length, 'bullet_point', [], 'bullets'],
+      ['写清商品特点', covered('F-03'), 'bullet_point', ['F-03'], 'bullets'],
+      ['写清适用场景', covered('F-06'), 'bullet_point', ['F-06'], 'bullets'],
+      [item.fitNote ? '写清成衣尺寸' : '写清类型与规格', covered(item.fitNote ? 'F-08' : 'F-01'),
+        'bullet_point', [item.fitNote ? 'F-08' : 'F-01'], 'bullets'],
+    ]),
+    row('商品声明与证据', [
+      ['五点均匹配同 SKU 已确认资料（' + supported.length + '/' + bullets.length + '）',
+        validBullets && supported.length === bullets.length, 'bullet_point', [...new Set(supported.map(row => row.factId))]],
+      ['材质与同 SKU 已确认资料一致', matches(listing.material, 'F-04'), 'material', ['F-04']],
+    ]),
   ];
-  return { total: rows.reduce((sum, row) => sum + row.points, 0), rows };
+  return { total: rows.reduce((sum, row) => sum + row.points, 0), max: rows.reduce((sum, row) => sum + row.max, 0),
+    bulletCount: supported.length + '/' + bullets.length, rows };
+}
+
+export function previewBulletEdit(task, revision, lines) {
+  editable(task);
+  requireValue(task.revision === revision && !task.operation, '建议已更新，请刷新后重试。');
+  const current = task.proposals.find(p => p.field === 'bullet_point');
+  requireValue(current && Array.isArray(lines) && lines.length <= 5 &&
+    lines.every(line => typeof line === 'string' && line.length <= 280), '请填写最多五条有效文案。', 400);
+  const rows = assessBulletLines(task, lines, current.before);
+  const edited = manualBullets(task, lines, current.before);
+  const changed = edited && !same(lines, current.before);
+  const before = scoreListing(task, task.listing);
+  const after = changed ? scoreListing(task, { ...task.listing, bullet_point: lines }) : null;
+  return { rows, valid: Boolean(edited), changed: Boolean(changed), before: before.total, after: after?.total ?? null,
+    evidenceBefore: before.bulletCount, evidenceAfter: after?.bulletCount ?? null };
 }
 
 function benchmark(task) {
@@ -546,6 +653,8 @@ function benchmark(task) {
     { label: '标题明确商品类型与规格', observed: reference.title, own: item.title, factId: 'F-01', field: 'item_name' },
     { label: '用具体设计说明商品特点', observed: reference.bullets[0], own: item.feature, factId: 'F-03', field: 'bullet_point' },
     { label: '说明适用场景', observed: reference.bullets[1], own: item.use, factId: 'F-06', field: 'bullet_point' },
+    ...(reference.sizeNote && item.fitNote ? [{ label: '回答尺码怎么选', observed: reference.sizeNote, own: item.fitNote,
+      factId: 'F-08', field: 'bullet_point' }] : []),
     { label: '性能或认证需独立证明', observed: reference.bullets[2], own: null },
   ].map(opportunity => ({ ...opportunity, supported: Boolean(confirmedFact(task, opportunity.factId)),
     covered: Boolean(opportunity.field && String(task.listing[opportunity.field]).toLowerCase()
@@ -581,12 +690,13 @@ function preview(workspace, task) {
   task.preview = {
     at: now(), passed: valid.length > 0 && !check.issues.length, issues: check.issues,
     fields: valid.map(p => p.field), conflicts: task.conflicts, gateField: check.gateField,
+    listing: composed(current, valid),
   };
   if (conflicts.length) {
     task.state = 'REVIEW';
     log(task, '原值或依赖已变化，相关确认已撤销。');
   }
-  if (task.preview.passed) log(task, 'Mock VALIDATION_PREVIEW 通过。');
+  if (task.preview.passed) log(task, '提交预检通过。');
   return check;
 }
 
@@ -626,6 +736,9 @@ function stopUnsent(operation, reason) {
 function sendRemaining(workspace, task) {
   requireWriteEnabled(workspace);
   const operation = task.operation;
+  operation.acceptedChecks = 0;
+  operation.lastAutomaticCheckAt = null;
+  operation.automaticCheckFailed = false;
   const next = operation.rows.filter(row => row.status === 'PREPARED' || row.status === 'THROTTLED');
   for (const row of next) {
     const listing = invokeAmazon(workspace, task, 'read', () => mockAmazon.read(task), '每字段发送前重读');
@@ -658,7 +771,7 @@ function sendRemaining(workspace, task) {
     }
     if (response.state === 'REJECTED') {
       row.result = 'REJECTED';
-      row.reason = 'Mock 拒绝该字段请求。';
+      row.reason = '该字段请求被拒绝。';
       continue;
     }
     row.sent = true;
@@ -676,7 +789,7 @@ function sendRemaining(workspace, task) {
   }
   operation.state = 'ACCEPTED';
   task.state = 'VERIFYING';
-  log(task, 'Mock 已返回请求回执，开始等待字段回读。');
+  log(task, '已收到请求回执，开始等待字段回读。');
   settle(workspace, task);
 }
 
@@ -684,7 +797,7 @@ function submit(workspace, task) {
   if (task.operation) return;
   requireWriteEnabled(workspace);
   editable(task);
-  requireValue(task.preview?.passed, '先运行 Mock 提交预检。');
+  requireValue(task.preview?.passed, '先运行提交预检。');
   if (task.scenario === 'conflict' && !task.conflictInjected && task.preview.fields.includes('item_name')) {
     task.platform.listing.item_name = productFor(task).currentTitle + ' (外部更新)';
     task.conflictInjected = true;
@@ -705,14 +818,35 @@ function submit(workspace, task) {
   sendRemaining(workspace, task);
 }
 
+const verificationDelays = [1200, 2500, 5000];
+
+export function verificationPlan(workspace, task) {
+  const operation = task.operation;
+  if (!operation || !['ACCEPTED', 'PROCESSING', 'SUBMIT_UNKNOWN'].includes(operation.state)) return null;
+  const unknown = operation.state === 'SUBMIT_UNKNOWN';
+  const count = (unknown ? operation.backgroundChecks : operation.acceptedChecks) ?? 0;
+  const limit = unknown ? runtimePolicy(workspace).backgroundLimit : verificationDelays.length;
+  const lastAttempt = operation.lastAutomaticCheckAt ?? Date.parse(operation.attempts.at(-1)?.at ?? task.createdAt);
+  const paused = task.access !== 'granted';
+  const remaining = Math.max(0, limit - count);
+  return { paused, remaining, dueAt: !paused && remaining ? lastAttempt + (unknown ? 15000 : verificationDelays[count]) : null };
+}
+
 export function verify(workspace, task, background = false) {
   const operation = task.operation;
-  requireValue(operation && ['ACCEPTED', 'PROCESSING', 'SUBMIT_UNKNOWN'].includes(operation.state), '当前没有需要核验的操作。');
-  requireValue(task.access === 'granted', '授权或访问权限中断，恢复后继续只读核验。');
-  if (background && operation.backgroundChecks >= runtimePolicy(workspace).backgroundLimit) return;
-  if (background) operation.backgroundChecks += 1;
+  const plan = verificationPlan(workspace, task);
+  requireValue(plan, '当前没有需要核验的操作。');
+  requireValue(!plan.paused, '授权或访问权限中断，恢复后继续只读核验。');
+  if (background && !plan.remaining) return;
+  if (background) {
+    const counter = operation.state === 'SUBMIT_UNKNOWN' ? 'backgroundChecks' : 'acceptedChecks';
+    operation[counter] = (operation[counter] ?? 0) + 1;
+    operation.lastAutomaticCheckAt = Date.now();
+    operation.automaticCheckFailed = true;
+  }
   operation.checks += 1;
   const { values, outcomes } = invokeAmazon(workspace, task, 'verify', () => mockAmazon.verify(task), background ? '后台只读核验' : '手动只读核验');
+  operation.automaticCheckFailed = false;
   for (const row of operation.rows.filter(item => item.sent && item.status !== 'RECONCILED')) {
     row.actual = values[row.field];
     row.checkedAt = now();
@@ -722,17 +856,17 @@ export function verify(workspace, task, background = false) {
     if (!outcome?.terminal) {
       row.result = matching ? 'OBSERVED_MATCH' : 'PENDING_VERIFY';
       if (row.status !== 'SUBMIT_UNKNOWN') row.status = 'PROCESSING';
-      row.reason = matching ? '已观察到字段匹配，原请求处理仍未确认结束。' : 'Mock 尚未提供处理终止证据。';
+      row.reason = matching ? '已观察到字段匹配，原请求处理仍未确认结束。' : '尚未取得处理结束的证据。';
       continue;
     }
     row.status = 'RECONCILED';
     row.result = matching && protectedMatch ? 'VERIFIED_MATCH' :
       outcome.rewritten && protectedMatch ? 'VERIFIED_REWRITTEN' : 'VERIFIED_DIFFERENT';
-    row.reason = protectedMatch ? 'Mock 请求已结束，已完成字段回读。' : '保护字段出现差异，需人工核对。';
+    row.reason = protectedMatch ? '请求已结束，已完成字段回读。' : '保护字段出现差异，需人工核对。';
   }
   addListing(workspace, task, values);
   if (operation.state !== 'SUBMIT_UNKNOWN') operation.state = 'PROCESSING';
-  log(task, '已执行第 ' + operation.checks + ' 次 Mock 只读核验。');
+  log(task, '已执行第 ' + operation.checks + ' 次只读核验。');
   settle(workspace, task);
 }
 
@@ -825,8 +959,10 @@ export function perform(workspace, task, action, data = {}) {
     task.blocked = entries(task).filter(p => !grounded(task, p))
       .flatMap(p => p.factIds.filter(id => !task.facts.find(f => f.id === id)?.confirmed).map(factId => ({ field: p.field, factId })));
     task.model = data.model ?? '本地模拟';
+    task.modelRun = data.run;
     if (!field) task.editorialFindings = data.findings ?? [];
     task.proposalPromptVersion = data.promptVersion;
+    task.modelExamples = data.examples;
     task.state = task.proposals.length ? 'REVIEW' : 'NEED_INFO';
     log(task, '生成 ' + task.proposals.length + ' 条建议。');
   } else if (action === 'edit-bullets') {
@@ -836,8 +972,9 @@ export function perform(workspace, task, action, data = {}) {
     requireValue(index >= 0, '请先生成五点建议。');
     const current = task.proposals[index];
     const original = task.originalBullets ?? current;
-    const next = data.restore === true ? original : manualBullets(task, data.lines);
-    requireValue(next && grounded(task, next), '改稿需要 1 至 5 条不重复、逐条有自家证据的卖点。');
+    const next = data.restore === true ? original : manualBullets(task, data.lines, current.before);
+    requireValue(next && grounded(task, { ...next, before: current.before }), '改稿需保留安全原句，或使用有自家证据的表达。');
+    requireValue(!same(current.before, next.value), '改稿与 Listing 原文相同，无需提交。');
     if (same(current.value, next.value)) return;
     task.originalBullets = original;
     task.proposals[index] = { ...next, before: current.before };
@@ -846,6 +983,17 @@ export function perform(workspace, task, action, data = {}) {
     for (const confirmed of Object.values(task.confirmations)) confirmed.revision = task.revision;
     task.preview = null;
     log(task, data.restore === true ? '恢复 AI 五点建议，原五点确认已撤销。' : '运营保存有据五点改稿，原五点确认已撤销。');
+  } else if (action === 'edit-title') {
+    editable(task);
+    requireValue(task.revision === data.revision && !task.operation, '建议已更新，请刷新后重试。');
+    const index = task.proposals.findIndex(p => p.field === 'item_name');
+    const choice = availableChoices(task).find(p => p.field === 'item_name' && p.id === data.choice);
+    requireValue(index >= 0 && choice, '请选择可核对的标题表达。');
+    const current = task.proposals[index];
+    if (current.id === choice.id) return;
+    task.proposals[index] = { ...choice, before: current.before };
+    invalidateFields(task, ['item_name']);
+    log(task, '运营更换标题表达，原确认已撤销。');
   } else if (action === 'confirm') {
     editable(task);
     requireValue(task.revision === data.revision && typeof data.confirmed === 'boolean', '建议已更新，请刷新确认。');
@@ -926,10 +1074,30 @@ export function present(workspace, task) {
   } : null;
   return {
     ...result, scores, issueProgress: issueProgress(task), writePaused: Boolean(workspace.amazon?.writePaused), backgroundLimit: runtimePolicy(workspace).backgroundLimit,
+    verification: verificationPlan(workspace, task),
     bulletOptions: task.proposals.some(p => p.field === 'bullet_point') ? bulletOptions(task) : [],
+    bulletOriginal: task.originalBullets?.value,
+    titleOptions: task.proposals.some(p => p.field === 'item_name') ? availableChoices(task).filter(p => p.field === 'item_name') : [],
     benchmark: benchmark(task), product: productFor(task), schema: mockAmazon.getProductTypeSchema(task), fields,
     locked: Boolean(lockFor(workspace, skuOf(task))), lockOwned: lockFor(workspace, skuOf(task)) === task.id,
     evidence: Object.fromEntries(Object.entries({ ...seedEvidence, ...task.evidenceSnapshots }).filter(([id]) =>
       task.facts.some(fact => fact.evidenceId === id && fact.available))),
   };
+}
+
+export function summarizeTask(task) {
+  const { id, state, objective, scenario, createdAt, bound, operation } = task;
+  const summary = { id, state, objective, scenario, createdAt, sku: bound, queue: 'action', next: '审阅优化建议', step: 0 };
+  if (['VERIFYING', 'SUBMIT_UNKNOWN'].includes(state)) return { ...summary, queue: 'waiting', next: '查看核验进度', step: 3 };
+  if (state === 'READY_TO_CONTINUE') return { ...summary, next: '确认续发剩余字段', step: 3 };
+  if (state === 'THROTTLED') return { ...summary, next: '处理限流', step: 3 };
+  if (operation && (state === 'PARTIAL_SUCCESS' || state === 'RESULT' || state === 'COMPLETED' &&
+      task.proposals.some(p => !operation.rows.some(row => row.field === p.field)))) {
+    return { ...summary, next: '处理未通过或未发送字段', step: 3 };
+  }
+  if (task.conflicts?.length) return { ...summary, next: '重审发生变化的字段' };
+  if (!operation && task.preview?.passed) return { ...summary, next: '核对并提交已确认字段', step: 3 };
+  if (state === 'COMPLETED') return { ...summary, queue: 'done', next: operation ? '查看已核验结果' : '查看诊断结果', step: operation ? 3 : 0 };
+  const recovery = { IDENTITY_REQUIRED: '更正商品标识', READ_FAILED: '重试读取', AUTH_REQUIRED: '检查授权', PERMISSION_DENIED: '检查访问权限' };
+  return { ...summary, next: recovery[state] || (state === 'NEED_INFO' ? '检查缺少的商品资料' : summary.next) };
 }

@@ -3,13 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { amazonTools, availableChoices, configurePolicy, createTask, DemoError, emptyWorkspace, fields, initializeWorkspace, manageTool, perform, present, probeAmazon, product,
-  productFor, resetListing, runtimePolicy, scenarios, testTool, toolRegistry, toolSources, verify } from './demo.mjs';
+import { amazonTools, configurePolicy, createTask, DemoError, emptyWorkspace, fields, initializeWorkspace, manageTool, perform, present, probeAmazon, product,
+  previewBulletEdit, productFor, resetListing, runtimePolicy, scenarios, summarizeTask, testTool, toolRegistry, toolSources,
+  verificationPlan, verify } from './demo.mjs';
 import { catalog, competitorCatalog, defaultProduct, displayCatalog, initialListingFor, scenarioPresets } from './catalog.mjs';
 import { addKnowledge, configuration, configureModel, configurePrompt, editorialReview, extractMaterial, judgeProposal, judgeSnapshot, knowledge, modelChoices,
-  modelRequest, publicConfiguration, settingsSnapshot, suggestEvalChanges, workflow } from './system.mjs';
+  modelRequest, promptConfiguration, publicConfiguration, settingsSnapshot, suggestEvalChanges, workflow } from './system.mjs';
 import { evidenceCases, regressionCases, suiteVersion } from './eval-suite.mjs';
 import { references, saveReference } from './references.mjs';
+import { fewShots, saveFewShot } from './few-shots.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dataPath = process.env.LISTING_DEMO_STORE || join(root, '.local-data', 'workspace.json');
@@ -48,8 +50,7 @@ function save() {
 }
 
 function taskList() {
-  return Object.values(workspace.tasks).map(({ id, state, objective, scenario, createdAt, bound }) =>
-    ({ id, state, objective, scenario, createdAt, sku: bound })).reverse();
+  return Object.values(workspace.tasks).map(summarizeTask).reverse();
 }
 
 function presentTask(task) {
@@ -64,17 +65,20 @@ function presentTask(task) {
   return { ...present(workspace, task), sources: sources.map(({ id, name, sku }) => ({ id, name, sku })) };
 }
 
-async function promptLab(data, savedConfig = configuration(workspace)) {
+async function promptLab(data, savedConfig = promptConfiguration(workspace)) {
   if (!['extract', 'proposal', 'review'].includes(data.node) || !['preview', 'run'].includes(data.action) ||
+      (data.exampleMode && !['none', 'generic', 'category'].includes(data.exampleMode)) ||
       typeof data.prompt !== 'string' || data.prompt.trim().length < 3 || data.prompt.length > 2400) {
     throw new DemoError('请选择要预览或试运行的提示词。', 400);
   }
   const active = Object.hasOwn(workspace.tasks, data.taskId) ? workspace.tasks[data.taskId] : null;
-  const item = active ? productFor(active) : defaultProduct;
+  const item = data.sampleSku ? catalog.find(product => product.sku === data.sampleSku) : active ? productFor(active) : defaultProduct;
+  if (!item) throw new DemoError('请选择有效的合成试跑商品。', 400);
   const known = knowledge(workspace);
   const source = known.find(record => record.id === data.sourceId && record.kind === '供应商材质') ??
     known.find(record => record.sku === item.sku && record.kind === '供应商材质');
-  const config = { ...savedConfig, [data.node === 'extract' ? 'prompt' : data.node + 'Prompt']: data.prompt.trim() };
+  const config = { ...savedConfig, exampleMode: data.exampleMode ?? savedConfig.exampleMode,
+    [data.node === 'extract' ? 'prompt' : data.node + 'Prompt']: data.prompt.trim() };
   if (data.node === 'extract') {
     const preview = modelRequest('extract', { excerpt: source.excerpt, sku: source.sku, targetSku: item.sku }, config);
     const result = data.action === 'run' ? await extractMaterial(source, config, item.sku) : null;
@@ -83,7 +87,7 @@ async function promptLab(data, savedConfig = configuration(workspace)) {
   // Use an isolated snapshot so an experiment cannot submit or change the selected task.
   const dryWorkspace = emptyWorkspace();
   const dryTask = createTask(dryWorkspace, {
-    identifierType: 'sku', identifier: item.sku, objective: 'improve', scenario: 'normal',
+    identifierType: 'sku', identifier: item.sku, objective: 'improve', scenario: 'content',
     scope: Object.keys(fields),
   });
   const matching = known.find(record => record.sku === item.sku && record.kind === '供应商材质');
@@ -94,11 +98,10 @@ async function promptLab(data, savedConfig = configuration(workspace)) {
   }
   if (data.node === 'review') {
     perform(dryWorkspace, dryTask, 'generate');
-    const preview = modelRequest('review', { before: dryTask.listing, proposals: dryTask.proposals, facts: dryTask.facts }, config);
+    const preview = modelRequest('review', dryTask, config);
     return { preview, result: data.action === 'run' ? await editorialReview(dryTask, dryTask.proposals, config) : null, sku: item.sku };
   }
-  const preview = modelRequest('proposal', { listing: dryTask.listing, rules: dryTask.issues,
-    facts: dryTask.facts.filter(fact => fact.confirmed), choices: availableChoices(dryTask) }, config);
+  const preview = modelRequest('proposal', dryTask, config);
   if (data.action === 'preview') return { preview, result: null, sku: item.sku };
   const result = await modelChoices(dryTask, config);
   perform(dryWorkspace, dryTask, 'generate', result);
@@ -108,8 +111,9 @@ async function promptLab(data, savedConfig = configuration(workspace)) {
 
 async function diagnoseContent(task) {
   if (!task.readAt || !['NEED_INFO', 'COMPLETED'].includes(task.state)) return;
-  const config = configuration(workspace);
-  if (task.objective === 'improve' && task.scope.includes('material') && !['missing', 'wrong-variant'].includes(task.scenario)) {
+  const config = promptConfiguration(workspace);
+  if (task.objective === 'improve' && (task.scope.includes('material') || task.scenario === 'content') &&
+      !['missing', 'wrong-variant'].includes(task.scenario)) {
     const source = knowledge(workspace).find(record => record.seeded && record.sku === task.bound && record.kind === '供应商材质');
     const result = await extractMaterial(source, { ...config, provider: 'mock' }, task.bound);
     if (result.status === '通过') {
@@ -122,7 +126,8 @@ async function diagnoseContent(task) {
   const analysis = await modelChoices(task, config);
   if (revision !== task.revision) return;
   if (task.objective === 'improve') perform(workspace, task, 'generate', analysis);
-  else { task.editorialFindings = analysis.findings ?? []; task.model = analysis.model; }
+  else { task.editorialFindings = analysis.findings ?? []; task.model = analysis.model; task.modelExamples = analysis.examples;
+    task.modelRun = analysis.run; task.proposalPromptVersion = analysis.promptVersion; }
 }
 
 async function runEvals(ids) {
@@ -131,7 +136,7 @@ async function runEvals(ids) {
   if (!Array.isArray(ids) || !ids.length || !ids.every(id => cases.some(item => item.id === id))) {
     throw new DemoError('请选择有效的评测用例。', 400);
   }
-  const config = configuration(workspace);
+  const config = promptConfiguration(workspace);
   const judge = configuration(workspace, 'judge');
   const run = { id: randomUUID().slice(0, 8), at: new Date().toISOString(), suiteVersion: activeSuite(),
     settings: settingsSnapshot(config), judge: judgeSnapshot(judge), items: [] };
@@ -208,8 +213,9 @@ async function runJudgeCase(id, main, judge) {
   if (id === 'J01') {
     const trial = await promptLab({ node: 'proposal', action: 'run', prompt: main.proposalPrompt }, main);
     proposal = trial.result.proposals.find(item => item.field === '五点描述')?.value ?? [];
-    if (main.provider === 'relay' && !trial.result.model.startsWith('本地服务中转')) {
-      throw new DemoError('主模型未完成候选生成，本次模型评审无法运行。');
+    if (main.provider === 'relay' && trial.result.run?.status !== 'model') {
+      return { passed: false, detail: '主模型未完成候选生成，规则回退不计作模型通过。' + (trial.result.run?.reason ?? ''),
+        engine: '主模型调用失败 · 规则已接管', modelRun: trial.result.run };
     }
   }
   const result = await judgeProposal(judge, evidence, proposal);
@@ -243,7 +249,7 @@ const send = (response, status, data) => {
 };
 const port = Number(process.env.PORT || 4175);
 
-const server = createServer(async (request, response) => {
+export const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, 'http://localhost');
     const { pathname } = url;
@@ -268,7 +274,7 @@ const server = createServer(async (request, response) => {
         workflow: workflow(task), taskId: task?.id, sku: task?.bound, audit: task?.audit ?? [],
         tools: amazonTools, toolSources, registry: toolRegistry(workspace), toolCalls: task?.toolCalls ?? [], policy: runtimePolicy(workspace),
         references: references(workspace),
-        promptHistory: workspace.promptHistory ?? {},
+        promptHistory: workspace.promptHistory ?? {}, examples: fewShots(workspace),
         amazon: { writePaused: Boolean(workspace.amazon?.writePaused), probe: workspace.amazon?.probe } });
     }
     if (pathname === '/api/system/policy' && request.method === 'POST') {
@@ -319,6 +325,11 @@ const server = createServer(async (request, response) => {
     if (pathname === '/api/system/prompt-lab' && request.method === 'POST') {
       return send(response, 200, await promptLab(await body(request)));
     }
+    if (pathname === '/api/system/few-shots' && request.method === 'POST') {
+      const examples = saveFewShot(workspace, await body(request));
+      save();
+      return send(response, 200, examples);
+    }
     if (pathname === '/api/system/connection' && request.method === 'POST') {
       const { role } = await body(request);
       if (role === 'judge') {
@@ -327,11 +338,11 @@ const server = createServer(async (request, response) => {
         const result = await judgeProposal(config, ['Material: Cotton.'], ['UPF 50+ sun protection']);
         return send(response, 200, { provider: config.model, status: result.pass ? '评审校准未通过' : '通过', reason: result.reason });
       }
-      const config = configuration(workspace);
+      const config = promptConfiguration(workspace);
       const dry = await promptLab({ node: 'proposal', action: 'run', prompt: config.proposalPrompt }, config);
-      const failed = config.provider === 'relay' && !dry.result.model.startsWith('本地服务中转');
+      const failed = config.provider === 'relay' && dry.result.run?.status !== 'model';
       return send(response, 200, { provider: dry.result.model, status: failed ? '连接未通过' : '通过',
-        reason: failed ? '主模型未返回可用的结构化诊断。请核对地址、模型名和密钥。' : '已完成合成 Listing 的诊断与候选选择。' });
+        reason: failed ? dry.result.run?.reason ?? '主模型未返回可用的结构化诊断。' : '已完成合成 Listing 的诊断与候选选择。' });
     }
     if (pathname === '/api/system/knowledge' && request.method === 'POST') {
       const record = addKnowledge(workspace, await body(request));
@@ -375,12 +386,13 @@ const server = createServer(async (request, response) => {
     if (!action && request.method === 'GET') return send(response, 200, presentTask(task));
     if (action && request.method === 'POST') {
       const data = await body(request);
+      if (action === 'preview-bullets') return send(response, 200, previewBulletEdit(task, data.revision, data.lines));
       if (action === 'fact') delete data.automatic;
       if (action === 'generate' || action === 'extract-evidence') {
         const revision = task.revision;
         if (action === 'generate') {
           if (data.field && !task.scope.includes(data.field)) throw new DemoError('请先将此字段加入修复范围。', 400);
-          Object.assign(data, await modelChoices(data.field ? { ...task, scope: [data.field] } : task, configuration(workspace)));
+          Object.assign(data, await modelChoices(data.field ? { ...task, scope: [data.field] } : task, promptConfiguration(workspace)));
         }
         else {
           if (!task.bound || !task.facts.find(item => item.id === 'F-04')?.available) throw new DemoError('请先绑定商品并补充材质资料。');
@@ -396,7 +408,7 @@ const server = createServer(async (request, response) => {
       if ((action === 'adopt' || action === 'preview') && task.bound && task.objective === 'improve' && !task.operation) {
         const revision = task.revision;
         const selected = task.proposals.filter(p => action === 'adopt' ? Array.isArray(data.fields) && data.fields.includes(p.field) : task.confirmations[p.field]);
-        if (selected.length) data.review = await editorialReview(task, selected, configuration(workspace));
+        if (selected.length) data.review = await editorialReview(task, selected, promptConfiguration(workspace));
         if (task.revision !== revision) throw new DemoError('建议已更新，请重新审核。');
       }
       perform(workspace, task, action, data);
@@ -411,17 +423,23 @@ const server = createServer(async (request, response) => {
   }
 });
 
-setInterval(() => {
+const verificationTimer = setInterval(() => {
   for (const id of Object.values(workspace.locks ?? {})) {
     const task = workspace.tasks[id];
-    if (task?.state !== 'SUBMIT_UNKNOWN' || task.access !== 'granted' || task.operation.backgroundChecks >= runtimePolicy(workspace).backgroundLimit) continue;
+    const plan = task && verificationPlan(workspace, task);
+    if (!plan?.dueAt || plan.dueAt > Date.now()) continue;
     try {
       verify(workspace, task, true);
-      save();
     } catch (error) {
       console.error('Mock 只读核验：' + error.message);
     }
+    try {
+      save();
+    } catch (error) {
+      console.error('保存核验状态：' + error.message);
+    }
   }
-}, 15000).unref();
+}, 500).unref();
 
-server.listen(port, '127.0.0.1', () => console.log('AI Listing Demo: http://127.0.0.1:' + port));
+server.on('close', () => clearInterval(verificationTimer));
+server.listen(port, '127.0.0.1', () => console.log('AI Listing Demo: http://127.0.0.1:' + server.address().port));

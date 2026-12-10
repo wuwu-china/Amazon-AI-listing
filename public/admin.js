@@ -30,7 +30,7 @@ let evalCaseGroup = '';
 let evalSampleFilter = 'all';
 let customDraft;
 const evalSteps = [['cases', '维护用例'], ['run', '选择并运行'], ['sample', '人工抽查'], ['suggest', '改进建议'], ['compare', '历史对比']];
-const tabs = [['workflow', '系统流程'], ['tools', '工具管理'], ['amazon', 'Amazon 接口'], ['policy', '诊断提醒与超时'], ['model', '模型设置'], ['prompt', '提示词'], ['knowledge', '知识数据库']];
+const tabs = [['workflow', '系统流程'], ['tools', '工具管理'], ['amazon', 'Amazon 接口'], ['policy', '诊断与核验策略'], ['model', '模型设置'], ['prompt', '提示词'], ['knowledge', '知识数据库']];
 const nodeDialog = document.querySelector('#node-dialog');
 let nodeSession;
 
@@ -94,7 +94,7 @@ function workflowMarkup() {
     esc(selected.name) + '</h3><span>' + selected.nodes.length + ' 个节点</span></header><div class="run-columns" aria-hidden="true"><span>执行节点</span><span>类型</span><span>状态</span></div>' +
     '<ol class="run-nodes">' + rows + '</ol></section><aside class="run-activity" aria-labelledby="run-activity-title"><h3 id="run-activity-title">最近活动</h3>' +
     (sku ? '<p class="run-sku">' + esc(sku) + '</p>' : '') + (audit.length ? timeline(audit.slice(0, 3)) : '<p class="hint">暂无操作记录。</p>') +
-    (audit.length > 3 ? '<details><summary>查看更多日志</summary>' + timeline(audit.slice(3, 12)) + '</details>' : '') + '</aside></div></section>';
+    (audit.length > 3 ? scanDetails('更多近期活动', timeline(audit.slice(3, 12))) : '') + '</aside></div></section>';
 }
 
 function modelMarkup() {
@@ -156,8 +156,8 @@ function toolsMarkup() {
       esc([item.sku, workspace.scenarios[item.scenario], date(item.createdAt)].filter(Boolean).join(' · ')) + '</option>').join('') + '</select></label>' +
     s.tools.map(tool => {
       const calls = s.toolCalls.filter(call => call.id === tool.id);
-      return '<details class="catalog-item"><summary>' + esc(tool.name) + ' ' + badge(tool.access) + ' ' + calls.length + ' 次</summary>' +
-        '<p><code>' + esc(tool.operation) + '</code></p>' + callList(calls) + '</details>';
+      return scanDetails(esc(tool.name) + ' ' + badge(tool.access) + ' ' + calls.length + ' 次',
+        '<p><code>' + esc(tool.operation) + '</code></p>' + callList(calls), { className: 'catalog-item' });
     }).join('') + actions(button('刷新轨迹', 'admin-refresh')));
 }
 
@@ -169,7 +169,7 @@ function toolForm(tool) {
     esc(tool.name) + '"></label><label class="block"><span>适配器操作</span><select name="kind"' + (tool.id ? ' disabled' : '') + '>' +
     kinds.map(op => '<option value="' + esc(op.id) + '"' + (op.id === tool.kind ? ' selected' : '') + '>' + esc(op.name) + '</option>').join('') +
     '</select></label><label class="block"><span>用途说明</span><textarea name="description" maxlength="240" rows="2">' + esc(tool.description) +
-    '</textarea></label><label class="block"><span>Mock 运行策略</span><select name="behavior">' + policies.map(([value, label]) =>
+    '</textarea></label><label class="block"><span>演示运行策略</span><select name="behavior">' + policies.map(([value, label]) =>
       '<option value="' + value + '"' + (tool.behavior === value ? ' selected' : '') + '>' + label + '</option>').join('') +
     '</select></label><label class="confirm"><input type="checkbox" name="enabled"' + (tool.enabled ? ' checked' : '') + '> 启用此工具</label>' +
     actions('<button type="submit" class="primary">保存工具</button>', button('取消编辑', 'admin-tool-cancel', { style: 'ghost' })) + '</form>';
@@ -177,58 +177,76 @@ function toolForm(tool) {
 
 function amazonMarkup() {
   const config = systemData.amazon;
-  return '<div class="grid">' + panel('Amazon 接口运行环境', 'Amazon 美国站 · Mock 适配器。测试使用独立合成快照。',
+  return '<div class="grid">' + panel('Amazon 接口运行环境', 'Amazon 美国站。接口测试使用独立快照。',
     '<dl class="config-list"><dt>Marketplace</dt><dd><code>ATVPDKIKX0DER</code></dd><dt>模拟写入</dt><dd>' +
     badge(config.writePaused ? '已暂停' : '可经确认提交', config.writePaused ? 'warn' : 'ok') + '</dd></dl>' +
     actions(button('运行只读接口测试', 'admin-amazon-probe', { style: 'primary' }),
-      button(config.writePaused ? '恢复 Mock 写入' : '暂停 Mock 写入', 'admin-amazon-write')) +
+      button(config.writePaused ? '恢复写入' : '暂停写入', 'admin-amazon-write')) +
     '<p class="hint">暂停会阻断发送和继续发送。读取、预检与未决回读仍可运行。</p>' +
     (config.probe ? '<h3>最近接口测试</h3><p>' + esc(date(config.probe.at) + ' · ' + config.probe.sku + ' · 预检问题 ' + config.probe.issues + ' 项') + '</p>' + callList(config.probe.calls) : '')) +
-    panel('运行操作映射', '当前执行全部走本地 Mock。真实接入待验证卖家授权、完整类目 Schema 和回读口径。',
+    panel('运行操作映射', '',
       '<ul>' + systemData.tools.map(tool => '<li><strong>' + esc(tool.name) + '</strong> <code>' + esc(tool.operation) + '</code></li>').join('') + '</ul>') + '</div>';
 }
 
 function policyMarkup() {
   const policy = systemData.policy;
-  return panel('诊断提醒与超时处理', '风险短语决定诊断时提醒运营核对哪些说法。超时设置决定系统可以自动查询几次结果。',
-    '<form id="policy-form" class="form"><label class="block"><span>附加风险短语</span>' +
-    '<textarea name="claimTerms" rows="3" maxlength="320" placeholder="例如 UPF 50+，certified organic">' + esc(policy.claimTerms.join('\n')) + '</textarea></label>' +
-    '<p class="hint">命中短语会提示核对。必填规则、事实证据与人工确认继续由服务端校验。</p>' +
-    '<label class="block"><span>提交超时后自动查询结果的次数</span><select name="backgroundLimit">' +
+  return panel('诊断与核验策略', '按工作区配置，适用于此 Demo 的所有 SKU。', '<form id="policy-form">' +
+    '<div class="policy-settings"><section aria-labelledby="claim-policy-title"><h3 id="claim-policy-title">诊断时提示核对</h3>' +
+    '<p>系统在读取 Listing 后扫描标题和五点描述。命中时，在诊断的「缺少依据」中标记对应字段。</p>' +
+    '<label class="block"><span>自定义风险短语</span>' +
+    '<textarea name="claimTerms" rows="3" maxlength="320" aria-describedby="claim-policy-hint" placeholder="例如 UPF 50+，certified organic">' + esc(policy.claimTerms.join('\n')) + '</textarea></label>' +
+    '<p id="claim-policy-hint" class="hint">最多 12 条，用逗号或换行分隔。保存后，下次读取并诊断时应用。</p></section>' +
+    '<section aria-labelledby="timeout-policy-title"><h3 id="timeout-policy-title">提交结果未知时核验</h3>' +
+    '<p>写入请求超时后，系统约每 15 秒只读查询一次，达到上限后可手动检查。</p>' +
+    '<label class="block"><span>后台查询上限</span><select name="backgroundLimit" aria-describedby="timeout-policy-hint">' +
     [0, 1, 2].map(i => '<option value="' + i + '"' + (i === policy.backgroundLimit ? ' selected' : '') + '>' + i + ' 次</option>').join('') +
-    '</select></label><p class="hint">例如建议设为 2 次：系统只查结果，直到结果明确前，同一 SKU 不会再次提交。</p><div><button class="primary">保存运行策略</button></div></form>');
+    '</select></label><p id="timeout-policy-hint" class="hint">保存后即时生效。选 0 次可手动检查。同一 SKU 的提交锁保留到结果明确。</p></section></div>' +
+    '<div class="policy-footer"><p class="hint">已保存：' + policy.claimTerms.length + ' 条短语 · 自动查询最多 ' + policy.backgroundLimit +
+    ' 次</p><button class="primary" type="submit" id="save-policy">保存运行策略</button></div></form>');
 }
 
 function promptMarkup() {
   const config = systemData.config;
-  return '<div class="grid prompt-cards">' + [
+  const examples = panel('提示词示例（Few-shot）', '正式调用优先用同商品类型示例，再用同类目或通用示例。每次最多三条。',
+    '<div class="few-shot-list">' + systemData.examples.map(item => {
+      const source = systemData.references.find(reference => reference.id === item.referenceId);
+      return '<div class="few-shot-row"><div><strong>' + esc(item.name) + '</strong><small>' +
+        esc([item.node === 'proposal' ? '诊断' : '复核', item.productType || item.category || '通用', 'v' + item.version,
+          item.enabled ? '启用' : '停用'].join(' · ')) +
+        (source ? ' · <a href="' + esc(source.url) + '" target="_blank" rel="noreferrer">参考来源</a>' : '') +
+        '</small></div>' + button('查看与编辑', 'admin-example-edit', { id: item.id }) + '</div>';
+    }).join('') + '</div>' + actions(button('新增诊断示例', 'admin-example-new', { id: 'proposal' }),
+      button('新增复核示例', 'admin-example-new', { id: 'review' })));
+  return examples + '<div class="grid prompt-cards">' + [
     ['proposal', '诊断与修改建议', '分析当前 Listing，并从已确认事实支持的候选中选择。', config.proposalPrompt, config.proposalPromptVersion],
     ['review', '改后内容复核', '逐项比较改前改后，说明改善、退步和遗留问题。', config.reviewPrompt, config.reviewPromptVersion],
   ].map(([id, title, description, text, version]) => panel(title, description,
-    badge('提示词 v' + version, 'ok') + '<p class="prompt-copy">' + esc(text) + '</p>' +
-    actions(button('编辑与试运行', 'admin-node', { id, style: 'primary' })) +
+    '<div class="prompt-toolbar">' + badge('提示词 v' + version, 'ok') +
+    button('编辑与试运行', 'admin-node', { id, style: 'secondary' }) + '</div><p class="prompt-copy">' + esc(text) + '</p>' +
     (systemData.promptHistory[id]?.length ? '<details><summary>历史版本</summary>' + systemData.promptHistory[id].map(previous =>
       '<article class="issue"><strong>v' + previous.version + '</strong><p>' + esc(previous.prompt) + '</p>' +
       button('恢复为新版本', 'admin-prompt-restore', { id: id + ':' + previous.version }) + '</article>').join('') + '</details>' : ''))).join('') + '</div>';
 }
 
 function knowledgeMarkup() {
-  const nav = actions(...[['products', 'ERP 商品库'], ['evidence', '证据资料库'], ['snapshots', '平台快照'], ['references', '优质竞品 Listing']].map(([id, name]) =>
-    button(name, 'admin-directory', { id, style: directoryTab === id ? 'primary' : 'ghost' })));
+  const nav = '<div class="admin-tabs" role="group" aria-label="知识库视图">' +
+    [['products', 'ERP 商品库'], ['evidence', '证据资料库'], ['snapshots', '平台快照'], ['references', '优质竞品 Listing']].map(([id, name]) =>
+      '<button type="button" data-action="admin-directory" data-id="' + id + '" aria-pressed="' + (directoryTab === id) +
+      '">' + name + '</button>').join('') + '</div>';
   if (directoryTab === 'references') return nav + referenceMarkup();
-  if (directoryTab === 'snapshots') return nav + panel('平台字段快照', '这是 Mock 平台读值，用来诊断和比较改动。', systemData.catalog.map(item => {
+  if (directoryTab === 'snapshots') return nav + panel('平台字段快照', '用于诊断和比较改动。', '<div class="scan-grid data-grid">' + systemData.catalog.map(item => {
     const listing = systemData.listings[item.sku];
-    return '<details class="record"><summary>' + esc(item.name) + ' ' + badge(item.sku) + '</summary>' +
+    return scanDetails(esc(item.name) + ' ' + badge(item.sku),
       '<dl class="catalog-data">' + Object.entries(workspace.fields).map(([key, label]) =>
-        '<div><dt>' + esc(label) + '</dt><dd>' + listingValue(listing[key]) + '</dd></div>').join('') + '</dl></details>';
-  }).join(''));
+        '<div><dt>' + esc(label) + '</dt><dd>' + listingValue(listing[key]) + '</dd></div>').join('') + '</dl>', { className: 'record snapshot-record' });
+  }).join('') + '</div>');
   if (directoryTab === 'products') {
-    return nav + panel('模拟 ERP 商品库', '商品主档和运营数据。标题、五点与写入状态来自独立的 Mock Listing 快照。',
+    return nav + panel('ERP 商品库', '商品主档与运营数据。标题、五点与写入状态在平台字段快照中查看。',
       '<div class="comparison-pickers"><label class="block"><span>搜索商品</span><input type="text" id="catalog-query" value="' +
       esc(catalogQuery) + '" placeholder="按 SKU 或商品名称查找"></label><label class="block"><span>商品分类</span>' +
       '<select id="catalog-category">' + ['全部', '服装', '箱包'].map(category => '<option' +
       (catalogCategory === category ? ' selected' : '') + '>' + category + '</option>').join('') + '</select></label></div>' +
-      '<div id="catalog-records" class="catalog-records">' + catalogRecords() + '</div>');
+      '<div id="catalog-records" class="scan-grid data-grid">' + catalogRecords() + '</div>');
   }
   const draft = knowledgeDraft || {};
   return nav + '<div class="grid knowledge-layout">' + panel('证据资料库', '商品规格用于核对事实，供应商材质单用于提取候选。任务保留引用时的原文。',
@@ -256,28 +274,34 @@ function referenceMarkup() {
     input('brand', '品牌', 60) + input('type', '商品类型', 24) + '</div>' + input('name', '商品名称', 140) + input('url', '公开商品页', 500, 'url') +
     '<label class="block"><span>借鉴笔记</span><textarea name="note" maxlength="700" rows="3" required>' + esc(d.note) + '</textarea></label>' +
     actions('<button class="primary">保存参考条目</button>', button('取消', 'admin-reference-cancel')) + '</form>' : '';
-  return panel('优质竞品 Listing', '选录品牌官网和 Amazon 公开商品页，按文案写法人工整理。可对照结构和表达，商品声明仍需自家证据。',
-    actions(...['服装', '箱包'].map(category => button(category + '（' + counts(category) + '）', 'admin-reference-category',
-      { id: category, style: category === referenceCategory ? 'primary' : 'secondary' })), button('新增参考', 'admin-reference-new')) + form +
-    systemData.references.filter(item => item.category === referenceCategory).map(item => '<article class="issue"><div class="badges"><strong>' +
-      esc(item.brand + ' · ' + item.name) + '</strong>' + badge(item.type) + badge(item.origin) + '</div><p>' + esc(item.note) + '</p>' +
-      '<a href="' + esc(item.url) + '" target="_blank" rel="noreferrer">查看公开商品页</a>' +
-      actions(button('编辑参考', 'admin-reference-edit', { id: item.id }), button('删除参考', 'admin-reference-delete', { id: item.id, style: 'ghost' })) + '</article>').join(''));
+  const cards = systemData.references.filter(item => item.category === referenceCategory).map(item =>
+    '<article class="reference-card"><div class="badges">' + badge(item.type) + badge(item.origin) +
+    '</div><h3>' + esc(item.brand + ' · ' + item.name) + '</h3><p>' + esc(item.note) + '</p>' +
+    '<div class="reference-card-actions"><a href="' + esc(item.url) + '" target="_blank" rel="noreferrer">查看公开商品页</a>' +
+    actions(button('编辑参考', 'admin-reference-edit', { id: item.id }), button('新建示例', 'admin-example-reference', { id: item.id }),
+      button('删除参考', 'admin-reference-delete', { id: item.id, style: 'ghost' })) +
+    '</div></article>').join('');
+  return panel('优质竞品 Listing', '对照公开商品页的内容结构与表达。商品声明需用自家证据。',
+    '<div class="reference-toolbar"><div class="actions" role="group" aria-label="竞品分类">' + ['服装', '箱包'].map(category =>
+      '<button type="button" class="' + (category === referenceCategory ? 'primary' : 'secondary') + '" data-action="admin-reference-category"' +
+      attr('data-id', category) + attr('aria-pressed', category === referenceCategory) + '>' + category + '（' + counts(category) + '）</button>').join('') +
+    '</div>' + button('新增参考', 'admin-reference-new') + '</div>' + form +
+    (cards ? '<div class="reference-grid">' + cards + '</div>' : '<p class="empty">这个分类还没有参考条目。</p>'));
 }
 
 function catalogRecords() {
   const query = catalogQuery.trim().toLowerCase();
   const rows = systemData.catalog.filter(item => (catalogCategory === '全部' || item.category === catalogCategory) &&
     [item.name, item.sku, item.asin, item.variant].some(value => value.toLowerCase().includes(query)));
-  return rows.length ? rows.map(item => '<details class="catalog-item"><summary><span>' + esc(item.name) + '</span>' +
-    badge(item.category) + '<code>' + esc(item.sku) + '</code><small>' + esc(item.variant) + '</small></summary>' +
+  return rows.length ? rows.map(item => scanDetails('<span>' + esc(item.name) + '</span>' +
+    badge(item.category) + '<code>' + esc(item.sku) + '</code><small>' + esc(item.variant) + '</small>',
     '<dl class="catalog-data">' + [
       ['ASIN 示例', item.asin], ['商品类型', item.type], ['商品材质', item.material], ['尺寸', item.dimensions],
       ['重量', item.weightGrams + ' g'], ['可用库存', item.stock + ' 件'], ['ERP 参考售价', '$' + item.priceUsd.toFixed(2)],
       ['使用场景', item.use], ['使用对象', item.subject], ['商品特点', item.feature],
       ['包装数量', item.pack],
     ].map(([label, value]) => '<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>').join('') +
-    '</dl></details>').join('') : '<p class="empty">没有匹配的商品。</p>';
+    '</dl>', { className: 'catalog-item' })).join('') : '<p class="empty">没有匹配的商品。</p>';
 }
 
 function knowledgeRecords() {
@@ -285,9 +309,43 @@ function knowledgeRecords() {
     [item.name, item.sku, item.locator, item.kind].some(value => value.toLowerCase().includes(searchTerm.trim().toLowerCase())));
   return matches.length ? [...new Set(matches.map(item => item.kind))].map(kind =>
     '<section class="evidence-group"><h3>' + esc(kind) + '</h3>' + matches.filter(item => item.kind === kind).map(item =>
-      '<details class="record"><summary>' + esc(item.name) + ' ' + badge(item.sku) + '</summary><p class="muted">' +
-      esc(item.locator) + '</p><div class="document" lang="en">' + esc(item.excerpt) + '</div></details>').join('') + '</section>').join('') :
+      scanDetails(esc(item.name) + ' ' + badge(item.sku), '<p class="muted">' +
+      esc(item.locator) + '</p><div class="document" lang="en">' + esc(item.excerpt) + '</div>', { className: 'record' })).join('') + '</section>').join('') :
     '<p class="empty">没有匹配的资料。</p>';
+}
+
+function openFewShot(example, source, node) {
+  node = example?.node ?? node;
+  const emptyInput = node === 'proposal' ? { listing: {}, rules: [], checks: [], facts: [], choices: [] } :
+    { before: {}, findings: [], ruleIssues: [], proposals: [], facts: [] };
+  const emptyOutput = node === 'proposal' ? { ids: [], findings: [] } : { verdict: 'unchanged', reasons: ['本轮没有实质改动。'] };
+  const match = (example?.category ?? source?.category ?? '') + '|' + (example?.productType ?? '');
+  const option = (value, label, active) => '<option value="' + esc(value) + '"' +
+    (value === active ? ' selected' : '') + '>' + esc(label) + '</option>';
+  const categories = systemData.catalog.map(item => item.category + '|' + item.type);
+  const referenceId = example?.referenceId || source?.id || '';
+  const jsonInput = (name, label, value) => '<label class="block"><span>' + label +
+    '</span><textarea name="' + name + '" spellcheck="false" rows="7" required>' + esc(JSON.stringify(value, null, 2)) +
+    '</textarea></label>';
+  nodeDialog.innerHTML = '<section class="node-dialog-body"><header class="panel-header"><div><h2 id="node-dialog-title">' +
+    (example ? '编辑' : '新增') + (node === 'proposal' ? '诊断示例' : '复核示例') +
+    '</h2><p>仅填写合成输入和正确输出。来源链接用于追溯写法。</p></div>' +
+    '<form method="dialog"><button class="ghost" aria-label="关闭示例编辑">关闭</button></form></header>' +
+    '<form id="few-shot-form" class="form"><input type="hidden" name="node" value="' + esc(node) + '">' +
+    '<input type="hidden" name="exampleId" value="' + esc(example?.id ?? '') + '">' +
+    '<label class="block"><span>示例名称</span><input name="name" required maxlength="60" value="' + esc(example?.name ?? '') + '"></label>' +
+    '<div class="comparison-pickers"><label class="block"><span>匹配范围</span><select name="match">' +
+    option('|', '通用', match) + option('服装|', '服装 · 通用', match) + option('箱包|', '箱包 · 通用', match) +
+    [...new Set(categories)].map(value => option(value, value.replace('|', ' · '), match)).join('') + '</select></label>' +
+    '<label class="block"><span>竞品参考来源（可选）</span><select name="referenceId">' + option('', '无', referenceId) +
+    (referenceId && !systemData.references.some(item => item.id === referenceId) ? option(referenceId, '原来源已移除', referenceId) : '') +
+    systemData.references.map(item => option(item.id, item.brand + ' · ' + item.name, referenceId)).join('') + '</select></label></div>' +
+    '<div class="comparison-pickers">' + jsonInput('input', '示例输入 JSON', example?.input ?? emptyInput) +
+    jsonInput('output', '期望输出 JSON', example?.output ?? emptyOutput) + '</div>' +
+    '<label class="confirm"><input type="checkbox" name="enabled"' + (example?.enabled ? ' checked' : '') +
+    '> 启用此示例</label><div><button type="submit" class="primary">保存示例</button></div></form>' +
+    '<div id="node-result" aria-live="polite"></div></section>';
+  nodeDialog.showModal();
 }
 
 function openNode(id) {
@@ -303,8 +361,8 @@ function openNode(id) {
     esc(node.output) + '</dd></div></dl>' + (node.observed ? '<p class="hint">最近记录 · ' + esc(node.observed) + '</p>' : '') +
     systemData.tools.filter(tool => tool.node === id).map(tool => {
       const active = systemData.registry.profiles.find(profile => profile.id === systemData.registry.bindings[tool.id]);
-      return '<details><summary>' + esc(tool.name) + ' · 当前 ' + esc(active.name + ' v' + active.version) + '</summary>' +
-        callList(systemData.toolCalls.filter(call => call.id === tool.id)) + '</details>';
+      return scanDetails(esc(tool.name) + ' · 当前 ' + esc(active.name + ' v' + active.version),
+        callList(systemData.toolCalls.filter(call => call.id === tool.id)));
     }).join('') +
     (isModel ? '<form id="node-form" class="form"><label class="block"><span>提示词 · <b id="node-version">v' +
       config[id + 'PromptVersion'] + '</b></span>' +
@@ -312,7 +370,11 @@ function openNode(id) {
       (id === 'extract' ? '<label class="block"><span>试运行资料</span><select name="sourceId"><option value="">当前商品的材质单</option>' +
         systemData.knowledge.filter(item => item.kind === '供应商材质').map(item =>
           '<option value="' + esc(item.id) + '">' + esc(item.name + ' · ' + item.sku) + '</option>').join('') +
-        '</select></label>' : '') +
+        '</select></label>' : '<div class="comparison-pickers"><label class="block"><span>合成试跑商品</span><select name="sampleSku">' +
+        systemData.catalog.map(item => '<option value="' + esc(item.sku) + '"' + (systemData.sku === item.sku ? ' selected' : '') +
+          '>' + esc(item.name + ' · ' + item.type) + '</option>').join('') +
+        '</select></label><label class="block"><span>示例策略</span><select name="exampleMode"><option value="category">按类目匹配</option>' +
+        '<option value="generic">固定通用示例</option><option value="none">不使用示例</option></select></label></div>') +
       '<div class="actions"><button class="primary" name="action" value="save">保存提示词</button>' +
       '<button class="secondary" name="action" value="preview">预览输入</button><button class="secondary" name="action" value="run">试运行</button></div>' +
       '<p class="hint">试运行使用当前模型设置与合成资料，结果不会写入任务或 Listing。本地模拟使用固定规则。</p></form>' : '') +
@@ -348,6 +410,11 @@ async function submitNode(event) {
           (result.quote ? ' 原文：' + result.quote : ''), result.status === '通过' ? 'ok' : 'warn') : '';
       resultBox.innerHTML = '<h3>' + (result ? '试运行结果' : '输入预览') + '</h3><p class="hint">合成样本 ' + esc(sku) +
         (result?.model ? ' · ' + esc(result.model) : '') + '</p>' + output +
+        (result?.run ? '<p class="hint">' + esc(['模型调用完成', '规则已接管', '本地规则试跑'][
+          ['model', 'fallback', 'local'].indexOf(result.run.status)]) + ' · ' + esc(result.run.durationMs) + ' ms' +
+          (result.run.reason ? ' · ' + esc(result.run.reason) : '') + '</p>' : '') +
+        (preview.examples ? '<p class="hint">' + (result?.examples ? '本次模型使用 ' : '请求预览匹配 ') +
+          (preview.examples.length ? preview.examples.map(item => esc(item.name + ' v' + item.version)).join('、') : '0 条示例') + '。</p>' : '') +
         '<details' + (!result ? ' open' : '') + '><summary>展开有效提示词、输入和输出格式</summary><pre>' +
         esc(JSON.stringify(preview, null, 2)) + '</pre></details>';
     }
@@ -397,8 +464,8 @@ function evalReport() {
       return '<tr><th scope="row"><span>' + esc(item.name) + '</span><code>' + esc(item.id) + '</code></th><td>' +
         (earlier ? verdict(earlier) + (prior.human?.[item.id] ? ' ' + badge('人工 ' + prior.human[item.id].score + '/5') : '') : '—') +
         '</td><td>' + verdict(item) + (chosen.human?.[item.id] ? ' ' + badge('人工 ' + chosen.human[item.id].score + '/5') : '') +
-        '<details><summary>' + esc(item.engine + ' · ' + item.duration + ' ms') + '</summary><p>' + esc(item.detail) +
-        '</p>' + (item.proposal ? '<ul>' + item.proposal.map(line => '<li>' + esc(line) + '</li>').join('') + '</ul>' : '') + '</details></td></tr>';
+        scanDetails(esc(item.engine + ' · ' + item.duration + ' ms'), '<p>' + esc(item.detail) +
+        '</p>' + (item.proposal ? '<ul>' + item.proposal.map(line => '<li>' + esc(line) + '</li>').join('') + '</ul>' : '')) + '</td></tr>';
     }).join('') + '</tbody></table></div>');
 }
 
@@ -518,13 +585,21 @@ function evalSuggestMarkup() {
 function adminMarkup(page) {
   if (page === 'evals') return evalData ? evalMarkup() : panel('Evals 评测', '页面暂未加载。', button('重新加载', 'admin-refresh'));
   if (!systemData) return panel('系统后台', '页面暂未加载。', button('重新加载', 'admin-refresh'));
-  const bar = '<div class="admin-tabs" role="group" aria-label="系统后台视图">' + tabs.map(([key, label]) =>
-    '<button type="button" data-action="admin-tab" data-id="' + key + '" aria-pressed="' + (adminTab === key) + '">' + label + '</button>').join('') + '</div>';
+  const bar = '<nav class="system-tabs" aria-label="系统后台视图">' + tabs.map(([key, label]) =>
+    '<button type="button" data-action="admin-tab" data-id="' + key + '"' + (adminTab === key ? ' aria-current="page"' : '') +
+    '>' + label + '</button>').join('') + '</nav>';
   const output = { workflow: workflowMarkup, tools: toolsMarkup, amazon: amazonMarkup, policy: policyMarkup, model: modelMarkup, prompt: promptMarkup, knowledge: knowledgeMarkup }[adminTab]();
-  return heading('系统后台', '查看任务如何执行，管理模型提示词与商品证据。') + bar + output;
+  return '<section class="system-shell">' + heading('系统后台', '') + bar +
+    '<div class="system-content">' + output + '</div></section>';
 }
 
 function handleAdmin(action, id) {
+  if (['admin-example-edit', 'admin-example-new', 'admin-example-reference'].includes(action)) {
+    const source = action === 'admin-example-reference' ? systemData.references.find(item => item.id === id) : null;
+    openFewShot(action === 'admin-example-edit' ? systemData.examples.find(item => item.id === id) : null, source,
+      action === 'admin-example-new' ? id : 'proposal');
+    return;
+  }
   if (action === 'admin-stage') {
     workflowStage = id;
     editUrl(true);
@@ -533,7 +608,10 @@ function handleAdmin(action, id) {
     return;
   }
   if (['admin-reference-category', 'admin-reference-new', 'admin-reference-edit', 'admin-reference-cancel'].includes(action)) {
-    if (action === 'admin-reference-category') referenceCategory = id;
+    if (action === 'admin-reference-category') {
+      referenceCategory = id;
+      editUrl(true);
+    }
     referenceEdit = action === 'admin-reference-new' ? { category: referenceCategory } :
       action === 'admin-reference-edit' ? systemData.references.find(item => item.id === id) : null;
     displayNotice();
@@ -579,6 +657,7 @@ function handleAdmin(action, id) {
   }
   if (action === 'admin-directory') {
     directoryTab = id;
+    editUrl(true);
     render();
     document.querySelector('[data-action=admin-directory][data-id="' + CSS.escape(id) + '"]')?.focus();
     return;
@@ -625,7 +704,7 @@ function handleAdmin(action, id) {
       const probe = action === 'admin-amazon-probe';
       systemData.amazon = await request('/system/amazon', { action: probe ? 'probe' : 'write-policy', paused: !systemData.amazon.writePaused });
       if (task) task = await request('/tasks/' + task.id);
-      displayNotice(probe ? '已完成 Mock 接口测试。' : systemData.amazon.writePaused ? '已暂停 Mock 写入。' : '已恢复 Mock 写入。', 'ok');
+      displayNotice(probe ? '接口测试已完成。' : systemData.amazon.writePaused ? '已暂停写入。' : '已恢复写入。', 'ok');
     } else if (action === 'admin-reference-delete') {
       systemData.references = await request('/system/references', { action: 'delete', id });
       referenceEdit = null;
@@ -711,12 +790,34 @@ document.addEventListener('change', async event => {
 });
 
 document.addEventListener('submit', event => {
+  if (event.target.id === 'few-shot-form') {
+    event.preventDefault();
+    const form = event.target;
+    const data = Object.fromEntries(new FormData(form));
+    const result = nodeDialog.querySelector('#node-result');
+    const save = form.querySelector('button[type=submit]');
+    save.disabled = true;
+    (async () => {
+      try {
+        const [category, productType] = data.match.split('|');
+        systemData.examples = await request('/system/few-shots', { ...data, id: data.exampleId, category, productType, enabled: data.enabled === 'on',
+          input: JSON.parse(data.input), output: JSON.parse(data.output) });
+        nodeDialog.close();
+        render();
+        displayNotice('示例已保存，后续请求使用新版本。', 'ok');
+      } catch (error) {
+        result.innerHTML = alert('未能保存示例', error instanceof SyntaxError ? '请输入有效的 JSON。' : error.message, 'danger');
+      } finally { save.disabled = false; }
+    })();
+    return;
+  }
   if (event.target.id === 'reference-form') {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.target));
     transact(async () => {
       systemData.references = await request('/system/references', { ...data, action: 'save', id: referenceEdit.id });
       referenceCategory = data.category;
+      editUrl(true);
       referenceEdit = null;
       displayNotice('已保存参考条目。', 'ok');
     });
@@ -766,7 +867,7 @@ document.addEventListener('submit', event => {
       systemData.policy = await request('/system/policy', { claimTerms: form.claimTerms, backgroundLimit: Number(form.backgroundLimit) });
       if (task) task = await request('/tasks/' + task.id);
       displayNotice('已保存运行策略。', 'ok');
-    });
+    }).then(() => document.querySelector('#save-policy')?.focus({ preventScroll: true }));
   } else if (event.target.id === 'tool-form') {
     Object.assign(toolEditor, { ...form, enabled: form.enabled === 'on' });
     transact(async () => {
