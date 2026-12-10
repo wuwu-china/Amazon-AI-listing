@@ -68,7 +68,8 @@ const seed = [
   { id: 'R-SAME', node: 'review', category: '', productType: '', name: '无实质改动',
     input: { before: { item_name: 'Fieldhouse Small Canvas Tote' }, findings: [], ruleIssues: [], proposals: [], facts: [] },
     output: { verdict: 'unchanged', reasons: ['本轮没有选中修改，标题保持原样。'] } },
-].map(item => ({ ...item, version: 1, enabled: true }));
+].map(item => ({ ...item, version: 1, enabled: true, polarity:
+  ['P-HANDBAG', 'P-MISSING', 'R-HANDBAG', 'R-APPAREL', 'R-MIXED'].includes(item.id) ? 'counter' : 'positive' }));
 
 const hasText = value => typeof value === 'string' && Boolean(value.trim());
 
@@ -86,8 +87,9 @@ export function validReviewOutput(result) {
 
 export function fewShots(workspace) {
   const edits = workspace.fewShotEdits ?? {};
-  return [...seed.map(item => edits[item.id] ?? item),
-    ...Object.values(edits).filter(item => !seed.some(defaultItem => defaultItem.id === item.id))];
+  return [...seed.map(item => ({ ...item, ...edits[item.id] })),
+    ...Object.values(edits).filter(item => !seed.some(defaultItem => defaultItem.id === item.id))
+      .map(item => ({ polarity: 'positive', ...item }))];
 }
 
 export function selectFewShots(examples, node, product, mode) {
@@ -115,7 +117,9 @@ export function saveFewShot(workspace, data) {
       validProposalOutput(output, input.choices) :
       validObject(input.before) && Array.isArray(input.findings) && Array.isArray(input.ruleIssues) &&
       Array.isArray(input.proposals) && input.proposals.every(validCandidate) && validReviewOutput(output));
-  if ((data.id && !previous) || !['proposal', 'review'].includes(data.node) || !hasText(data.name) || data.name.length > 60 ||
+  const polarity = data.polarity ?? previous?.polarity ?? 'positive';
+  if ((data.id && !previous) || !['proposal', 'review'].includes(data.node) || !['positive', 'counter'].includes(polarity) ||
+      !hasText(data.name) || data.name.length > 60 ||
       !['', '服装', '箱包'].includes(data.category) || (data.productType &&
         !catalog.some(item => item.category === data.category && item.type === data.productType)) ||
       (data.referenceId && !reference && previous?.referenceId !== data.referenceId) ||
@@ -128,7 +132,7 @@ export function saveFewShot(workspace, data) {
   (workspace.fewShotEdits ??= {})[id] = {
     id, version: (previous?.version ?? 0) + 1, enabled: data.enabled === true,
     node: data.node, category: data.category, productType: data.productType || '',
-    referenceId: data.referenceId || '', name: data.name.trim(), input, output,
+    referenceId: data.referenceId || '', name: data.name.trim(), polarity, input, output,
   };
   return fewShots(workspace);
 }

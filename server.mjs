@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { amazonTools, configurePolicy, createTask, DemoError, emptyWorkspace, fields, initializeWorkspace, manageTool, perform, present, probeAmazon, product,
-  previewBulletEdit, productFor, resetListing, runtimePolicy, scenarios, summarizeTask, testTool, toolRegistry, toolSources,
+  previewBulletEdit, productFor, resetListing, ruleSources, runtimePolicy, scenarios, summarizeTask, testTool, testWorkflowRule, toolRegistry, toolSources,
   verificationPlan, verify } from './demo.mjs';
 import { catalog, competitorCatalog, defaultProduct, displayCatalog, initialListingFor, scenarioPresets } from './catalog.mjs';
 import { addKnowledge, configuration, configureModel, configurePrompt, editorialReview, extractMaterial, judgeProposal, judgeSnapshot, knowledge, modelChoices,
@@ -179,25 +179,47 @@ function updateEvalCase(data) {
   save();
 }
 
+function defaultEvalAdvice(run) {
+  const failed = run.items.filter(item => item.passed === false).map(item => item.id);
+  const skipped = run.items.filter(item => item.skipped).map(item => item.id);
+  const low = Object.entries(run.human ?? {}).filter(([, mark]) => mark.score < 4).map(([id]) => id);
+  const list = ids => ids.slice(0, 4).join('、') + (ids.length > 4 ? ' 等' : '');
+  return { mode: '规则建议 · 根据本轮结果', items: [
+    failed.length && list(failed) + ' 自动失败。先核对预期与实际输出，优先修正证据或写入类问题，再复跑失败用例和单独保留的边界用例。',
+    low.length && list(low) + ' 人工低分。把抽查发现改写成可验证的预期行为，再复跑同类案例。',
+    skipped.length && list(skipped) + ' 已跳过。核对跳过原因，恢复对应条件后单独复跑。',
+    !failed.length && !low.length && '已执行的自动检查未发现失败。保留当前基线，下一轮加入此前未覆盖的边界用例，每次只验证一项改动。',
+  ].filter(Boolean).slice(0, 3) };
+}
+
 async function evalFeedback(data) {
   const run = workspace.evalRuns?.find(run => run.id === data.runId);
   if (!run) throw new DemoError('请先选择一轮评测。', 404);
   if (data.action === 'mark') {
     if (!run.items.some(item => item.id === data.caseId) || !Number.isInteger(data.score) || data.score < 1 || data.score > 5 ||
         typeof data.note !== 'string' || data.note.length > 500) throw new DemoError('请选择 1–5 分，抽查备注最多 500 字。', 400);
-    (run.human ??= {})[data.caseId] = { score: data.score, note: data.note.trim(), at: new Date().toISOString() };
+    run.human = { ...run.human, [data.caseId]: { score: data.score, note: data.note.trim(), at: new Date().toISOString() } };
     delete run.improvements;
   } else if (data.action === 'improve') {
     const judge = configuration(workspace, 'judge');
-    const focus = run.items.filter(item => item.skipped || item.passed === false || run.human?.[item.id]).slice(0, 12);
-    const fallback = [focus.some(item => item.skipped) ? '先配置独立评审模型，再复跑跳过的用例。' : '',
-      focus.some(item => item.passed === false) ? '优先复现失败用例，核对输入、规则和实际输出，再运行同版本回归。' : '',
-      Object.values(run.human ?? {}).some(item => item.score < 4) ? '优先复核低分案例的证据与人工理由，补成固定回归用例。' : '',
-      '保留本轮作为基线；每次只更改一项设置，再比较相同用例。'].filter(Boolean);
-    if (judge.provider !== 'relay') run.improvements = { mode: '规则建议 · 独立模型未启用', items: fallback };
+    const config = configuration(workspace);
+    if (judge.provider !== 'relay') run.improvements = defaultEvalAdvice(run);
     else {
-      const summary = focus.map(({ id, name, detail, passed, skipped }) => ({ id, name, detail, passed, skipped, human: run.human?.[id] }));
-      run.improvements = { mode: '独立评审模型 · ' + judge.model, items: await suggestEvalChanges(judge, summary) };
+      const priority = item => item.passed === false ? 0 : run.human?.[item.id]?.score < 4 ? 1 : item.skipped ? 2 : 3;
+      const reviewed = run.human ?? {};
+      const candidates = run.items.filter(item => item.skipped || item.passed === false || reviewed[item.id]);
+      const focus = candidates.sort((a, b) => priority(a) - priority(b)).slice(0, 12)
+        .map(({ id, name, expected, detail, engine, passed, skipped }) => ({
+          id, name, expected, detail, engine, passed, skipped, human: reviewed[id],
+        }));
+      const feedback = { total: run.items.length, passed: run.items.filter(item => item.passed).length,
+        failed: run.items.filter(item => item.passed === false).length, skipped: run.items.filter(item => item.skipped).length,
+        reviewed: Object.keys(reviewed).length, focusTruncated: candidates.length > focus.length, focus,
+        covered: run.items.map(({ id, name }) => ({ id, name })) };
+      const human = run.human;
+      const items = await suggestEvalChanges(judge, feedback, config.evalPrompt);
+      if (run.human !== human) throw new DemoError('抽查记录已更新，请重新生成建议。', 409);
+      run.improvements = { mode: '独立评审模型 · ' + judge.model, items, version: config.evalPromptVersion };
     }
   } else throw new DemoError('无效评测操作。', 400);
   save();
@@ -272,26 +294,58 @@ export const server = createServer(async (request, response) => {
         catalog: displayCatalog, listings: Object.fromEntries(catalog.map(item => [item.sku,
           workspace.listings[item.sku] ?? initialListingFor(item)])),
         workflow: workflow(task), taskId: task?.id, sku: task?.bound, audit: task?.audit ?? [],
-        tools: amazonTools, toolSources, registry: toolRegistry(workspace), toolCalls: task?.toolCalls ?? [], policy: runtimePolicy(workspace),
+        tools: amazonTools, toolSources, ruleSources: { ...ruleSources, extract: extractMaterial.toString(),
+          'evidence-rule': extractMaterial.toString() }, registry: toolRegistry(workspace), toolCalls: task?.toolCalls ?? [], policy: runtimePolicy(workspace),
         references: references(workspace),
         promptHistory: workspace.promptHistory ?? {}, examples: fewShots(workspace),
         amazon: { writePaused: Boolean(workspace.amazon?.writePaused), probe: workspace.amazon?.probe } });
     }
     if (pathname === '/api/system/policy' && request.method === 'POST') {
-      const policy = configurePolicy(workspace, await body(request));
+      const input = await body(request);
+      const current = runtimePolicy(workspace);
+      const policy = configurePolicy(workspace, {
+        claimTerms: input.node === 'outcome' ? current.claimTerms.join('\n') : input.claimTerms,
+        backgroundLimit: input.node === 'diagnose' ? current.backgroundLimit : input.backgroundLimit,
+      });
       save();
       return send(response, 200, policy);
     }
     if (pathname === '/api/system/tools' && request.method === 'POST') {
       const data = await body(request);
-      if (data.action === 'test') {
-        const isolated = emptyWorkspace();
+      if (['test', 'test-draft'].includes(data.action)) {
+        const isolated = { ...emptyWorkspace(), tools: structuredClone(workspace.tools) };
         const sample = createTask(isolated, { identifier: defaultProduct.sku, identifierType: 'sku', scenario: 'content', objective: 'diagnose' });
-        return send(response, 200, { trial: testTool(workspace, sample, data.id) });
+        let id = data.id;
+        if (data.action === 'test-draft') {
+          // An isolated draft can be tested even when its saved counterpart is bound.
+          const draft = manageTool(isolated, { ...data, id: undefined, action: 'save' });
+          id = draft.history[0].id;
+        }
+        return send(response, 200, { trial: testTool(isolated, sample, id) });
       }
       const registry = manageTool(workspace, data);
       save();
       return send(response, 200, { registry });
+    }
+    if (pathname === '/api/system/rule-lab' && request.method === 'POST') {
+      const input = await body(request);
+      const isolated = emptyWorkspace();
+      if (typeof input.title !== 'string' || input.title.length > 250 || typeof input.excerpt !== 'string' || input.excerpt.length > 1000 ||
+          !['pass', 'blocked'].includes(input.sample)) throw new DemoError('请核对试跑样本与输入长度。', 400);
+      configurePolicy(isolated, input);
+      if (['extract', 'evidence-rule'].includes(input.node)) {
+        const source = { id: 'RULE-LAB', sku: input.sample === 'blocked' ? 'OTHER-SKU' : defaultProduct.sku, excerpt: input.excerpt };
+        const result = await extractMaterial(source, { ...configuration(workspace), provider: 'mock' }, defaultProduct.sku);
+        if (input.node === 'evidence-rule' && result.status === '通过') {
+          const sample = createTask(isolated, { identifier: defaultProduct.sku, identifierType: 'sku',
+            scenario: 'normal', objective: 'improve', scope: ['material'] });
+          perform(isolated, sample, 'extract-evidence', { source, result });
+          const fact = sample.facts.find(item => item.id === 'F-04');
+          return send(response, 200, { input: source, result, fact: { id: fact.id, confirmed: fact.confirmed, quote: fact.quote } });
+        }
+        return send(response, 200, { input: source, result });
+      }
+      return send(response, 200, testWorkflowRule(isolated, input));
     }
     if (pathname === '/api/system/amazon' && request.method === 'POST') {
       const data = await body(request);
@@ -355,8 +409,11 @@ export const server = createServer(async (request, response) => {
       return send(response, 200, references(workspace));
     }
     if (pathname === '/api/evals' && request.method === 'GET') {
-      return send(response, 200, { suiteVersion: activeSuite(), config: settingsSnapshot(configuration(workspace)), judge: judgeSnapshot(configuration(workspace, 'judge')),
-        cases: evalCases().map(evalCaseSummary), custom: workspace.customCases ?? [], runs: workspace.evalRuns ?? [] });
+      const config = configuration(workspace);
+      return send(response, 200, { suiteVersion: activeSuite(), config: settingsSnapshot(config), judge: judgeSnapshot(configuration(workspace, 'judge')),
+        improvementPrompt: { text: config.evalPrompt, version: config.evalPromptVersion, history: workspace.promptHistory?.eval ?? [] },
+        cases: evalCases().map(evalCaseSummary), custom: workspace.customCases ?? [],
+        runs: (workspace.evalRuns ?? []).map(run => ({ ...run, improvements: run.improvements ?? defaultEvalAdvice(run) })) });
     }
     if (pathname === '/api/evals/cases' && request.method === 'POST') {
       updateEvalCase(await body(request));

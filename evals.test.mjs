@@ -40,7 +40,8 @@ test('服务中转使用 Chat Completions 且密钥仅发给配置地址', async
     res.setHeader('Content-Type', 'application/json');
     const input = JSON.parse(body.messages[1].content);
     const output = body.model === 'fixture-copy-example' ? { ids: ['EX-C1'], findings: [] } :
-      body.model === 'fixture-judge' ? Array.isArray(input) ? { suggestions: ['复查失败用例'] } : { pass: false, reason: '无防晒证据' } :
+      body.model === 'fixture-follow-up' ? { verdict: 'improved', reasons: ['标题补充了规格'], followUp: '对比同一搜索词的曝光与点击。' } :
+      body.model === 'fixture-judge' ? input.focus ? { suggestions: ['复查失败用例'] } : { pass: false, reason: '无防晒证据' } :
       input.choices ? { ids: input.choices.slice(0, 1).map(item => item.id), findings: [{ field: 'item_name', reason: '标题笼统', action: '补清规格' }] } :
         input.proposals ? { verdict: 'mixed', reasons: ['仍有材质待补'] } : { value: 'Polycarbonate', quote: 'Material: Polycarbonate.' };
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(output) } }] }));
@@ -83,7 +84,9 @@ test('服务中转使用 Chat Completions 且密钥仅发给配置地址', async
   assert.deepEqual(verdict, { pass: false, reason: '无防晒证据' });
   assert.equal(calls[1].key, 'Bearer judge-test-key');
   assert.equal(calls[1].body.model, 'fixture-judge');
-  assert.deepEqual(await suggestEvalChanges(configuration(store, 'judge'), [{ id: 'J01', passed: false }]), ['复查失败用例']);
+  const evalPrompt = configurePrompt(store, { node: 'eval', prompt: '引用原用例 ID 和预期行为。' });
+  assert.deepEqual(await suggestEvalChanges(configuration(store, 'judge'), { focus: [{ id: 'J01', passed: false }] }, evalPrompt.evalPrompt), ['复查失败用例']);
+  assert.match(calls[2].body.messages[0].content, /引用原用例 ID/);
   configureModel(store, { provider: 'relay', model: 'fixture-model', baseUrl: endpoint });
   const workspace = emptyWorkspace();
   const task = createTask(workspace, { objective: 'improve', scope: ['item_name'], identifierType: 'sku', identifier: product.sku, scenario: 'normal' });
@@ -123,6 +126,9 @@ test('服务中转使用 Chat Completions 且密钥仅发给配置地址', async
   assert.equal(rejected.run.status, 'fallback');
   assert.match(rejected.run.reason, /候选或字段/);
   assert.ok(!rejected.selectedIds.includes('EX-C1'));
+  const reviewed = await editorialReview(task, task.proposals, { ...promptConfiguration(store), model: 'fixture-follow-up' });
+  assert.equal(reviewed.verdict, '内容有改善');
+  assert.equal(reviewed.followUp, '对比同一搜索词的曝光与点击。');
 });
 
 test('按商品类型匹配示例、按类目回退，保存版本及停用生效', () => {
@@ -227,6 +233,46 @@ test('应用 HTTP 边界保留确认门、同 SKU 写锁与只读核验', { time
   assert.equal(checked.task.operation.checks, 1);
   assert.equal(checked.task.operation.attempts.length, 1);
   assert.equal(checked.task.lockOwned, true);
+
+  await t.test('隔离试跑可命中草稿规则并处理未知结果，工作区状态仍一致', async () => {
+    const trial = (await api('/system/tools', { action: 'test-draft', kind: 'preview', name: '试跑拦截',
+      description: '', enabled: true, behavior: 'block-preview' })).task.trial;
+    assert.equal(trial.result[0].rule, 'TOOL_POLICY');
+    assert.ok(trial.input.listing.item_name);
+    const before = (await api('/system')).task;
+    assert.ok(!before.registry.profiles.some(tool => tool.name === '试跑拦截'));
+    const lab = (node, sample, extra = {}) => api('/system/rule-lab', { node, sample, claimTerms: 'eco-friendly',
+      backgroundLimit: 1, title: '', excerpt: 'Material: Cotton.', ...extra });
+    assert.equal((await lab('diagnose', 'pass')).task.issues[0].rule, 'UNSUPPORTED_CLAIM');
+    const evidence = (await lab('evidence-rule', 'pass')).task;
+    assert.equal(evidence.result.status, '通过');
+    assert.equal(evidence.fact.confirmed, false);
+    assert.equal((await lab('evidence-rule', 'blocked')).task.result.status, '已拦截');
+    assert.equal((await lab('preflight', 'blocked')).task.passed, false);
+    assert.equal((await lab('preflight', 'pass')).task.passed, true);
+    const outcome = (await lab('outcome', 'blocked')).task;
+    assert.equal(outcome.state, 'SUBMIT_UNKNOWN');
+    assert.equal(outcome.initialCheck.remaining, 1);
+    assert.equal(outcome.lockRetained, true);
+    assert.deepEqual((await api('/system')).task.policy, before.policy);
+    assert.equal((await api(path)).task.operation.checks, 1);
+  });
+
+  await t.test('评测建议随人工抽查更新，改进提示词独立保存', async () => {
+    const initial = (await api('/evals')).task;
+    const caseId = initial.cases.find(item => item.group !== '独立模型评审').id;
+    const { task: run } = await api('/evals/run', { ids: [caseId, 'J01'] });
+    const readAdvice = async () => (await api('/evals')).task.runs.find(item => item.id === run.id).improvements.items;
+    assert.ok((await readAdvice()).some(item => item.includes('J01')));
+    assert.equal((await api('/evals/feedback', { runId: run.id, action: 'mark', caseId, score: 2, note: '需要核对依据' })).code, 200);
+    assert.ok((await readAdvice()).some(item => item.includes(caseId) && item.includes('人工低分')));
+    const prompt = initial.improvementPrompt.text + '\n先核对抽查中提供的具体证据。';
+    assert.equal((await api('/system/prompt', { node: 'eval', prompt })).code, 200);
+    const updated = (await api('/evals')).task.improvementPrompt;
+    assert.equal(updated.version, initial.improvementPrompt.version + 1);
+    assert.equal(updated.text, prompt);
+    assert.equal(updated.history[0].prompt, initial.improvementPrompt.text);
+  });
 });
 
 test('公开参考库每类十条，编辑和移除仅影响工作区', () => {

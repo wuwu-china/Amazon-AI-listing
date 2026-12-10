@@ -29,7 +29,7 @@ let evalStep = 'cases';
 let evalCaseGroup = '';
 let evalSampleFilter = 'all';
 let customDraft;
-const evalSteps = [['cases', '维护用例'], ['run', '选择并运行'], ['sample', '人工抽查'], ['suggest', '改进建议'], ['compare', '历史对比']];
+const evalSteps = [['cases', '维护用例'], ['run', '选择并运行'], ['sample', '人工抽查'], ['compare', '历史对比'], ['improvement-prompt', '改进建议Prompt']];
 const tabs = [['workflow', '系统流程'], ['tools', '工具管理'], ['amazon', 'Amazon 接口'], ['policy', '诊断与核验策略'], ['model', '模型设置'], ['prompt', '提示词'], ['knowledge', '知识数据库']];
 const nodeDialog = document.querySelector('#node-dialog');
 let nodeSession;
@@ -70,8 +70,7 @@ function workflowMarkup() {
       completed ? (completed === nodes.length ? '已完成' : completed + '/' + nodes.length + ' 节点完成') : '待执行';
     return { ...stage, nodes, tone, label, skipped, completed };
   });
-  const selected = stages.find(stage => stage.id === workflowStage) ?? stages.find(stage => stage.tone === 'danger') ??
-    stages.find(stage => stage.tone === 'running' || stage.tone === 'warn') ?? stages.findLast(stage => stage.completed) ?? stages[0];
+  const selected = stages.find(stage => stage.id === workflowStage) ?? stages[0];
   const stageStrip = '<ol class="run-stages" aria-label="执行阶段">' + stages.map((stage, i) => '<li><button type="button" class="run-stage"' +
     attr('data-action', 'admin-stage') + attr('data-id', stage.id) + attr('aria-pressed', stage === selected) + '><span class="run-stage-index">' +
     String(i + 1).padStart(2, '0') + '</span><span class="run-stage-copy"><strong>' + esc(stage.name) + '</strong><small class="run-state ' + stage.tone +
@@ -130,6 +129,16 @@ function callList(calls) {
     '<p class="empty">此任务暂无该工具的调用记录。</p>';
 }
 
+function labOutput(value) {
+  return '<pre class="lab-output" tabindex="0">' + esc(JSON.stringify(value, null, 2)) + '</pre>';
+}
+
+function toolTrialMarkup(trial) {
+  return '<div class="tool-trial" aria-live="polite"><h4>最近试跑 · ' + esc(trial.status) + '</h4>' +
+    '<p class="hint">' + esc(trial.scope + ' · ' + trial.ms + ' ms') + '</p>' +
+    labOutput({ input: trial.input, output: trial.result, error: trial.error }) + '</div>';
+}
+
 function toolsMarkup() {
   const s = systemData;
   const active = s.registry.profiles.filter(tool => !tool.deleted);
@@ -141,12 +150,13 @@ function toolsMarkup() {
         badge('v' + tool.version) + badge(tool.access) + badge(bound ? '流程使用中' : tool.enabled ? '待绑定' : '已停用', bound ? 'ok' : '') + '</div></div>' +
         '<p><code>' + esc(tool.operation) + '</code></p><p>' + esc(tool.description || s.tools.find(op => op.id === tool.kind)?.description) + '</p>' +
         actions(button('编辑', 'admin-tool-edit', { id: tool.id }),
-          tool.kind !== 'send' ? button('试运行', 'admin-tool-test', { id: tool.id, disabled: !tool.enabled }) : '',
+          button('试运行', 'admin-tool-test', { id: tool.id, disabled: !tool.enabled }),
           !bound ? button('用于工作流', 'admin-tool-bind', { id: tool.id, disabled: !tool.enabled }) : '',
           !bound && !tool.builtin ? button('删除', 'admin-tool-delete', { id: tool.id, style: 'ghost' }) : '') +
         '<details><summary>运行实现</summary><pre class="tool-code">' + esc(s.toolSources[tool.kind]) + '</pre></details>' +
+        (toolTrial?.toolId === tool.id ? toolTrialMarkup(toolTrial) : '') +
         (toolToast?.id === tool.id ? '<span class="tool-toast" role="status">' + badge(toolToast.text, toolToast.tone) + '</span>' : '') + '</article>';
-    }).join('') + '</div>' + (toolTrial ? '<h3>最近试运行</h3>' + callList([toolTrial]) : '') +
+    }).join('') + '</div>' +
     '<details><summary>变更记录与已删除工具</summary><ul class="trace">' + s.registry.history.map(item =>
       '<li><time>' + date(item.at) + '</time>' + esc(item.action + ' · ' + item.name + ' · v' + item.version) + '</li>').join('') + '</ul>' +
     s.registry.profiles.filter(tool => tool.deleted).map(tool => button('恢复 ' + tool.name, 'admin-tool-restore', { id: tool.id })).join('') + '</details>') +
@@ -172,7 +182,11 @@ function toolForm(tool) {
     '</textarea></label><label class="block"><span>演示运行策略</span><select name="behavior">' + policies.map(([value, label]) =>
       '<option value="' + value + '"' + (tool.behavior === value ? ' selected' : '') + '>' + label + '</option>').join('') +
     '</select></label><label class="confirm"><input type="checkbox" name="enabled"' + (tool.enabled ? ' checked' : '') + '> 启用此工具</label>' +
-    actions('<button type="submit" class="primary">保存工具</button>', button('取消编辑', 'admin-tool-cancel', { style: 'ghost' })) + '</form>';
+    '<p class="hint">试跑使用一次性样本。提交工具也可试跑，结果只保留在样本中。</p>' +
+    actions('<button type="submit" name="action" value="save" class="primary">保存工具</button>',
+      '<button type="submit" name="action" value="test-draft" class="secondary">试跑草稿</button>',
+      button('取消编辑', 'admin-tool-cancel', { style: 'ghost' })) + '</form>' +
+    (toolTrial?.draft ? toolTrialMarkup(toolTrial) : '');
 }
 
 function amazonMarkup() {
@@ -210,14 +224,15 @@ function promptMarkup() {
   const examples = panel('提示词示例（Few-shot）', '正式调用优先用同商品类型示例，再用同类目或通用示例。每次最多三条。',
     '<div class="few-shot-list">' + systemData.examples.map(item => {
       const source = systemData.references.find(reference => reference.id === item.referenceId);
-      return '<div class="few-shot-row"><div><strong>' + esc(item.name) + '</strong><small>' +
+      return '<div class="few-shot-row"><div><strong>' + esc(item.name) + '</strong>' +
+        '<span class="badge example-' + (item.polarity === 'counter' ? 'counter">反例' : 'positive">正例') + '</span><small>' +
         esc([item.node === 'proposal' ? '诊断' : '复核', item.productType || item.category || '通用', 'v' + item.version,
           item.enabled ? '启用' : '停用'].join(' · ')) +
         (source ? ' · <a href="' + esc(source.url) + '" target="_blank" rel="noreferrer">参考来源</a>' : '') +
         '</small></div>' + button('查看与编辑', 'admin-example-edit', { id: item.id }) + '</div>';
     }).join('') + '</div>' + actions(button('新增诊断示例', 'admin-example-new', { id: 'proposal' }),
       button('新增复核示例', 'admin-example-new', { id: 'review' })));
-  return examples + '<div class="grid prompt-cards">' + [
+  return '<div class="grid prompt-cards">' + [
     ['proposal', '诊断与修改建议', '分析当前 Listing，并从已确认事实支持的候选中选择。', config.proposalPrompt, config.proposalPromptVersion],
     ['review', '改后内容复核', '逐项比较改前改后，说明改善、退步和遗留问题。', config.reviewPrompt, config.reviewPromptVersion],
   ].map(([id, title, description, text, version]) => panel(title, description,
@@ -225,7 +240,7 @@ function promptMarkup() {
     button('编辑与试运行', 'admin-node', { id, style: 'secondary' }) + '</div><p class="prompt-copy">' + esc(text) + '</p>' +
     (systemData.promptHistory[id]?.length ? '<details><summary>历史版本</summary>' + systemData.promptHistory[id].map(previous =>
       '<article class="issue"><strong>v' + previous.version + '</strong><p>' + esc(previous.prompt) + '</p>' +
-      button('恢复为新版本', 'admin-prompt-restore', { id: id + ':' + previous.version }) + '</article>').join('') + '</details>' : ''))).join('') + '</div>';
+      button('恢复为新版本', 'admin-prompt-restore', { id: id + ':' + previous.version }) + '</article>').join('') + '</details>' : ''))).join('') + '</div>' + examples;
 }
 
 function knowledgeMarkup() {
@@ -334,6 +349,8 @@ function openFewShot(example, source, node) {
     '<form id="few-shot-form" class="form"><input type="hidden" name="node" value="' + esc(node) + '">' +
     '<input type="hidden" name="exampleId" value="' + esc(example?.id ?? '') + '">' +
     '<label class="block"><span>示例名称</span><input name="name" required maxlength="60" value="' + esc(example?.name ?? '') + '"></label>' +
+    '<label class="block"><span>示例类型</span><select name="polarity">' +
+    option('positive', '正例 · 演示合适的做法', example?.polarity) + option('counter', '反例 · 演示如何处理错误或风险', example?.polarity) + '</select></label>' +
     '<div class="comparison-pickers"><label class="block"><span>匹配范围</span><select name="match">' +
     option('|', '通用', match) + option('服装|', '服装 · 通用', match) + option('箱包|', '箱包 · 通用', match) +
     [...new Set(categories)].map(value => option(value, value.replace('|', ' · '), match)).join('') + '</select></label>' +
@@ -346,6 +363,34 @@ function openFewShot(example, source, node) {
     '> 启用此示例</label><div><button type="submit" class="primary">保存示例</button></div></form>' +
     '<div id="node-result" aria-live="polite"></div></section>';
   nodeDialog.showModal();
+}
+
+function ruleForm(id) {
+  const { claimTerms, backgroundLimit } = systemData.policy;
+  const configurable = ['diagnose', 'outcome'].includes(id);
+  const evidence = ['extract', 'evidence-rule'].includes(id);
+  const sampleLabels = {
+    diagnose: ['含自定义短语的标题', '含内置风险声明的标题'],
+    extract: ['同 SKU 材质单', '其他 SKU 材质单'],
+    'evidence-rule': ['同 SKU 材质单', '其他 SKU 材质单'],
+    preflight: ['已逐字段确认', '尚未取得确认'],
+    outcome: ['成功写入，核验匹配', '提交结果未知，保留写锁'],
+  };
+  const [pass, blocked] = sampleLabels[id];
+  return '<form id="rule-lab-form" class="form" data-node="' + id + '">' +
+    '<p class="hint">用隔离样本运行工作流的同一规则。可修改输入，带策略的节点可以先试跑再保存。</p>' +
+    '<label class="block"><span>样本场景</span><select name="sample"><option value="pass">' + pass +
+    '</option><option value="blocked">' + blocked + '</option></select></label>' +
+    (id === 'diagnose' ? '<label class="block"><span>试跑标题（留空采用场景默认值）</span><input name="title" maxlength="250"></label>' : '') +
+    (evidence ? '<label class="block"><span>供应商原文</span><textarea name="excerpt" rows="3" maxlength="1000">Material: Cotton.</textarea></label>' : '') +
+    (id === 'diagnose' ? '<label class="block"><span>自定义风险短语</span><textarea name="claimTerms" rows="2" maxlength="320">' +
+      esc(claimTerms.join('\n')) + '</textarea></label>' : '') +
+    (id === 'outcome' ? '<label class="block"><span>结果未知的后台查询上限</span><select name="backgroundLimit">' +
+      [0, 1, 2].map(i => '<option value="' + i + '"' + (i === backgroundLimit ? ' selected' : '') + '>' + i + ' 次</option>').join('') +
+      '</select></label>' : '') +
+    actions('<button type="submit" name="action" value="run" class="primary">试运行规则</button>',
+      configurable ? '<button type="submit" name="action" value="save" class="secondary">保存策略</button>' : '') +
+    '</form><details><summary>服务端运行实现</summary><pre class="tool-code">' + esc(systemData.ruleSources[id]) + '</pre></details>';
 }
 
 function openNode(id) {
@@ -362,6 +407,7 @@ function openNode(id) {
     systemData.tools.filter(tool => tool.node === id).map(tool => {
       const active = systemData.registry.profiles.find(profile => profile.id === systemData.registry.bindings[tool.id]);
       return scanDetails(esc(tool.name) + ' · 当前 ' + esc(active.name + ' v' + active.version),
+        actions(button('编辑工具与试跑', 'admin-node-tool', { id: active.id })) +
         callList(systemData.toolCalls.filter(call => call.id === tool.id)));
     }).join('') +
     (isModel ? '<form id="node-form" class="form"><label class="block"><span>提示词 · <b id="node-version">v' +
@@ -377,7 +423,8 @@ function openNode(id) {
         '<option value="generic">固定通用示例</option><option value="none">不使用示例</option></select></label></div>') +
       '<div class="actions"><button class="primary" name="action" value="save">保存提示词</button>' +
       '<button class="secondary" name="action" value="preview">预览输入</button><button class="secondary" name="action" value="run">试运行</button></div>' +
-      '<p class="hint">试运行使用当前模型设置与合成资料，结果不会写入任务或 Listing。本地模拟使用固定规则。</p></form>' : '') +
+      '<p class="hint">试运行使用当前模型设置与合成资料，结果不会写入任务或 Listing。本地模拟使用固定规则。</p></form>' :
+      node.type === '确定性规则' ? ruleForm(id) : '') +
     '<div id="node-result" aria-live="polite"></div></section>';
   nodeDialog.showModal();
 }
@@ -473,7 +520,8 @@ function evalMarkup() {
   const trail = '<nav class="eval-trail" aria-label="评测流程">' + evalSteps.map(([id, label], index) =>
     '<button type="button" data-action="admin-eval-step" data-id="' + id + '"' + (evalStep === id ? ' aria-current="step"' : '') +
     '><small>' + (index + 1) + '</small>' + label + '</button>').join('') + '</nav>';
-  const content = { cases: evalCaseManagement, run: evalRunMarkup, sample: evalSampleMarkup, suggest: evalSuggestMarkup, compare: evalReport }[evalStep]();
+  const content = { cases: evalCaseManagement, run: evalRunMarkup, sample: evalSampleMarkup, compare: evalReport,
+    'improvement-prompt': evalImprovementPrompt }[evalStep]();
   return '<div class="eval-workbench"><header class="eval-heading"><h1>Evals 评测</h1><span>' +
     esc(evalData.suiteVersion) + ' · ' + evalData.cases.length + ' 个用例</span></header>' + trail + content + '</div>';
 }
@@ -548,11 +596,11 @@ function evalSampleMarkup() {
     '<label class="eval-filter"><span>筛选结果</span><select id="eval-sample-filter">' +
     [['all', '全部结果'], ['pending', '待抽查'], ['failed', '仅失败']].map(([value, label]) =>
       '<option value="' + value + '"' + (value === evalSampleFilter ? ' selected' : '') + '>' + label + '</option>').join('') +
-    '</select></label>' + actions(button('查看改进建议', 'admin-eval-step', { id: 'suggest' })) + '</div>' +
+    '</select></label></div>' +
     '<dl class="eval-review-summary">' + [['自动通过', passed, 'ok'], ['自动失败', failed, 'danger'], ['已跳过', skipped],
       ['人工已评', reviewed + ' / ' + (run.items.length - skipped)]].map(([label, total, color]) =>
       '<div' + (color ? ' data-tone="' + color + '"' : '') + '><dt>' + label + '</dt><dd>' + total + '</dd></div>').join('') +
-    '</dl><p class="eval-rating-guide hint">1 分 · 严重错误　 3 分 · 需要修改　 5 分 · 符合预期</p>' +
+    '</dl>' + evalSuggestMarkup(run) + '<p class="eval-rating-guide hint">1 分 · 严重错误　 3 分 · 需要修改　 5 分 · 符合预期</p>' +
     '<div class="eval-review-table"><table><thead><tr><th scope="col">用例与期望</th><th scope="col">自动结果</th><th scope="col">人工抽查评分</th></tr></thead><tbody>' +
     (samples.length ? samples.map(item => {
     const mark = run.human?.[item.id];
@@ -574,12 +622,20 @@ function evalSampleMarkup() {
   }).join('') : '<tr><td colspan="3" class="empty">没有符合条件的评测结果。</td></tr>') + '</tbody></table></div></section>';
 }
 
-function evalSuggestMarkup() {
-  const run = evalData.runs.find(item => item.id === candidateRun);
-  if (!run) return panel('改进建议', '完成一次运行后可生成建议。', button('前往运行', 'admin-eval-step', { id: 'run' }));
-  return panel('改进建议', '依据本轮结果和人工抽查提出复验建议。启用独立模型时会发送评测摘要与抽查理由。', evalRunPicker() +
-    actions(button('生成改进建议', 'admin-eval-improve', { style: 'primary' }), button('查看历史对比', 'admin-eval-step', { id: 'compare' })) +
-    (run.improvements ? '<p>' + esc(run.improvements.mode) + '</p><ul>' + run.improvements.items.map(item => '<li>' + esc(item) + '</li>').join('') + '</ul>' : ''));
+function evalSuggestMarkup(run) {
+  const advice = run.improvements;
+  return '<div class="eval-advice">' + panel('本轮改进建议', advice?.mode + (advice?.version ? ' · 提示词 v' + advice.version : ''),
+    '<ul>' + (advice?.items ?? []).map(item => '<li>' + esc(item) + '</li>').join('') + '</ul>' +
+    (evalData.judge.provider === 'relay' ? actions(button('用独立模型生成建议', 'admin-eval-improve')) : '')) + '</div>';
+}
+
+function evalImprovementPrompt() {
+  const prompt = evalData.improvementPrompt;
+  return panel('改进建议Prompt', '版本 v' + prompt.version + ' · 供独立评审模型生成本轮建议时使用。', '<form id="eval-prompt-form" class="form">' +
+    '<label class="block"><span>提示词</span><textarea name="prompt" rows="18" required minlength="3" maxlength="2400">' +
+    esc(prompt.text) + '</textarea></label><div><button type="submit" class="primary">保存新版本</button></div></form>' +
+    (prompt.history.length ? '<details><summary>历史版本</summary>' + prompt.history.map(item =>
+      '<article class="issue"><strong>v' + item.version + '</strong><p class="prompt-copy">' + esc(item.prompt) + '</p></article>').join('') + '</details>' : ''));
 }
 
 function adminMarkup(page) {
@@ -594,6 +650,13 @@ function adminMarkup(page) {
 }
 
 function handleAdmin(action, id) {
+  if (action === 'admin-node-tool') {
+    nodeDialog.close();
+    adminTab = 'tools';
+    editUrl();
+    handleAdmin('admin-tool-edit', id);
+    return;
+  }
   if (['admin-example-edit', 'admin-example-new', 'admin-example-reference'].includes(action)) {
     const source = action === 'admin-example-reference' ? systemData.references.find(item => item.id === id) : null;
     openFewShot(action === 'admin-example-edit' ? systemData.examples.find(item => item.id === id) : null, source,
@@ -636,6 +699,7 @@ function handleAdmin(action, id) {
     return;
   }
   if (['admin-tool-new', 'admin-tool-edit', 'admin-tool-cancel'].includes(action)) {
+    if (toolTrial?.draft) toolTrial = null;
     toolEditor = action === 'admin-tool-new' ? { kind: 'read', name: '', description: '', behavior: 'standard', enabled: true } :
       action === 'admin-tool-edit' ? { ...systemData.registry.profiles.find(tool => tool.id === id) } : null;
     displayNotice();
@@ -685,7 +749,8 @@ function handleAdmin(action, id) {
       if (result.registry) systemData.registry = result.registry;
       if (result.trial) {
         toolTrial = result.trial;
-        toolToast = { id, text: toolTrial.status === '完成' ? '运行成功' : '运行结果 · ' + toolTrial.status, tone: toolTrial.status === '完成' ? 'ok' : 'warn' };
+        const succeeded = ['完成', 'ACCEPTED'].includes(toolTrial.status);
+        toolToast = { id, text: '运行结果 · ' + (labels[toolTrial.status] ?? toolTrial.status), tone: succeeded ? 'ok' : 'warn' };
         clearTimeout(toolToastTimer);
         toolToastTimer = setTimeout(() => { toolToast = null; document.querySelector('.tool-toast')?.remove(); }, 1150);
       } else displayNotice('已更新工具管理。', 'ok');
@@ -859,10 +924,35 @@ document.addEventListener('submit', event => {
     submitNode(event);
     return;
   }
-  if (!['model-form', 'knowledge-form', 'tool-form', 'policy-form'].includes(event.target.id)) return;
+  if (event.target.id === 'rule-lab-form') {
+    event.preventDefault();
+    const form = event.target;
+    const values = new FormData(form);
+    const data = { node: form.dataset.node, sample: values.get('sample'), title: values.get('title') ?? '',
+      excerpt: values.get('excerpt') ?? '', claimTerms: values.get('claimTerms') ?? systemData.policy.claimTerms.join('\n'),
+      backgroundLimit: Number(values.get('backgroundLimit') ?? systemData.policy.backgroundLimit) };
+    const output = nodeDialog.querySelector('#node-result');
+    const save = event.submitter?.value === 'save';
+    for (const button of form.querySelectorAll('button')) button.disabled = true;
+    output.textContent = save ? '正在保存策略…' : '正在试运行…';
+    request(save ? '/system/policy' : '/system/rule-lab', data).then(result => {
+      if (save) systemData.policy = result;
+      output.innerHTML = save ? alert('策略已保存', '后续诊断或核验将采用这份配置。', 'ok') : labOutput(result);
+    }).catch(error => { output.innerHTML = alert('处理失败', error.message, 'danger'); }).finally(() => {
+      for (const button of form.querySelectorAll('button')) button.disabled = false;
+    });
+    return;
+  }
+  if (!['model-form', 'knowledge-form', 'tool-form', 'policy-form', 'eval-prompt-form'].includes(event.target.id)) return;
   event.preventDefault();
   const form = Object.fromEntries(new FormData(event.target));
-  if (event.target.id === 'policy-form') {
+  if (event.target.id === 'eval-prompt-form') {
+    transact(async () => {
+      await request('/system/prompt', { node: 'eval', prompt: form.prompt });
+      await loadAdmin('evals');
+      displayNotice('已保存改进建议提示词。', 'ok');
+    }).then(() => document.querySelector('#eval-prompt-form button')?.focus());
+  } else if (event.target.id === 'policy-form') {
     transact(async () => {
       systemData.policy = await request('/system/policy', { claimTerms: form.claimTerms, backgroundLimit: Number(form.backgroundLimit) });
       if (task) task = await request('/tasks/' + task.id);
@@ -870,10 +960,16 @@ document.addEventListener('submit', event => {
     }).then(() => document.querySelector('#save-policy')?.focus({ preventScroll: true }));
   } else if (event.target.id === 'tool-form') {
     Object.assign(toolEditor, { ...form, enabled: form.enabled === 'on' });
+    const draft = event.submitter?.value === 'test-draft';
     transact(async () => {
-      ({ registry: systemData.registry } = await request('/system/tools', { ...toolEditor, action: 'save', revision: toolEditor.version }));
-      toolEditor = null;
-      displayNotice('工具已保存。流程只执行当前绑定的工具。', 'ok');
+      const result = await request('/system/tools', { ...toolEditor, action: draft ? 'test-draft' : 'save', revision: toolEditor.version });
+      if (draft) toolTrial = { ...result.trial, draft: true };
+      else {
+        systemData.registry = result.registry;
+        toolEditor = null;
+        if (toolTrial?.draft) toolTrial = null;
+        displayNotice('工具已保存。流程只执行当前绑定的工具。', 'ok');
+      }
     });
   } else if (event.target.id === 'model-form') {
     const { apiKey, ...settings } = form;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { catalog, catalogEvidence, competitorCatalog, findProduct, initialListingFor, product } from './catalog.mjs';
+import { catalog, catalogEvidence, competitorCatalog, defaultProduct, findProduct, initialListingFor, product } from './catalog.mjs';
 export { product } from './catalog.mjs';
 
 export const fields = { item_name: '商品标题', bullet_point: '五点描述', material: '商品材质' };
@@ -453,17 +453,58 @@ export function probeAmazon(workspace, task) {
 
 export function testTool(workspace, task, profileId) {
   const profile = toolRegistry(workspace).profiles.find(tool => tool.id === profileId && !tool.deleted);
-  requireValue(profile && profile.kind !== 'send', '请选择支持独立试运行的工具。', 400);
+  requireValue(profile, '请选择有效工具。', 400);
+  const patch = { field: 'item_name', expected: productFor(task).title };
+  if (profile.kind === 'verify') mockAmazon.send(task, { attempts: [{}] }, patch);
   const handlers = { read: () => mockAmazon.read(task), schema: () => mockAmazon.getProductTypeSchema(task),
-    preview: () => mockAmazon.preview(task.listing, task), verify: () => mockAmazon.verify(task) };
+    preview: () => mockAmazon.preview(task.listing, task), verify: () => mockAmazon.verify(task),
+    send: () => mockAmazon.send(task, { attempts: [{}] }, patch) };
   task.toolCalls = [];
   task.toolFailures = {};
+  let result;
+  let errorMessage;
   try {
-    invokeAmazon(workspace, task, profile.kind, handlers[profile.kind], '隔离样本 · ' + profile.name, profileId);
+    result = invokeAmazon(workspace, task, profile.kind, handlers[profile.kind], '隔离样本 · ' + profile.name, profileId);
   } catch (error) {
     if (!(error instanceof DemoError)) throw error;
+    errorMessage = error.message;
   }
-  return task.toolCalls[0];
+  return { ...task.toolCalls[0], input: { sku: task.bound, ...(profile.kind === 'preview' ? { listing: task.listing } :
+    ['send', 'verify'].includes(profile.kind) ? { patch } : {}) }, result, error: errorMessage };
+}
+
+export const ruleSources = { diagnose: diagnose.toString(), preflight: checkSubmission.toString(),
+  outcome: verify.toString() };
+
+export function testWorkflowRule(workspace, input) {
+  const { node, sample } = input;
+  requireValue(['diagnose', 'preflight', 'outcome'].includes(node), '请选择有效的规则节点。', 400);
+  const task = createTask(workspace, { identifier: defaultProduct.sku, identifierType: 'sku',
+    scenario: 'content', objective: 'improve', scope: ['item_name'] });
+  if (node === 'diagnose') {
+    if (input.title?.trim()) task.listing.item_name = input.title.trim();
+    else task.listing.item_name = sample === 'blocked' ? 'Waterproof Crewneck T-Shirt' :
+      [task.listing.item_name, runtimePolicy(workspace).claimTerms[0]].filter(Boolean).join(' ');
+    return { listing: task.listing, policy: runtimePolicy(workspace), issues: diagnose(workspace, task) };
+  }
+  perform(workspace, task, 'generate');
+  if (node === 'preflight' && sample === 'blocked') {
+    try {
+      const result = checkSubmission(workspace, task);
+      return { passed: !result.issues.length, issues: result.issues };
+    } catch (error) {
+      if (!(error instanceof DemoError)) throw error;
+      return { passed: false, reason: error.message };
+    }
+  }
+  perform(workspace, task, 'adopt', { revision: task.revision, fields: ['item_name'] });
+  if (node === 'preflight') return task.preview;
+  if (sample === 'blocked') task.scenario = 'unknown';
+  perform(workspace, task, 'submit', { revision: task.revision });
+  const planned = verificationPlan(workspace, task);
+  verify(workspace, task);
+  return { state: task.operation.state, fields: task.operation.rows, nextCheck: verificationPlan(workspace, task),
+    initialCheck: planned, lockRetained: Boolean(lockFor(workspace, task.bound)) };
 }
 
 export function createTask(workspace, data) {

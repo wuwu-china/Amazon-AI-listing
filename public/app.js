@@ -238,26 +238,36 @@ function scoreChanges(before, after, selection) {
 function scoreMarkup(after, label, compareTo, current = false) {
   const before = current ? task.scores?.listing : task.scores?.before;
   if (!before) return '';
+  const checklist = result => '<ul class="score-checklist">' + result.checks.map(check =>
+    '<li>' + (check.passed ? '通过 · ' : '待改 · ') + esc(check.name) + '</li>').join('') + '</ul>';
+  const breakdown = current ? '<details class="score-breakdown"><summary>查看全部检查明细</summary><table class="content-checks">' +
+    '<thead><tr><th scope="col">评分维度</th><th scope="col">原 Listing</th>' + (after ? '<th scope="col">采纳后 · 预估</th>' : '') +
+    '</tr></thead><tbody>' + before.rows.map((row, index) => '<tr><th scope="row">' + esc(row.label) +
+    '</th><td>' + checklist(row) + '</td>' + (after ? '<td>' + checklist(after.rows[index]) + '</td>' : '') + '</tr>').join('') +
+    '</tbody></table></details>' : '';
   return panel(after ? '优化前后评分' : 'Listing 诊断评分', '', '<table class="content-checks"><thead><tr>' +
     '<th scope="col">评分维度</th><th scope="col">' + (current ? '原 Listing' : '任务初始快照') +
     '</th>' + (after ? '<th scope="col">' + esc(label) + '</th>' : '') + '</tr></thead><tbody>' +
     '<tr class="content-score-total"><th scope="row">通过项数</th><td><strong>' + esc(before.total) +
     '</strong> / ' + esc(before.max) + '</td>' + (after ? '<td><strong>' + esc(after.total) + '</strong> / ' + esc(after.max) + '</td>' : '') + '</tr>' +
-    (after ? '<tr><td colspan="3">' + scoreChanges(before, after, current) + '</td></tr>' : '') +
+    (after && !current ? '<tr><td colspan="3">' + scoreChanges(before, after, false) + '</td></tr>' : '') +
     before.rows.map((row, i) => {
       const cells = after ? [row, after.rows[i]] : [row];
-      return '<tr><th scope="row">' + esc(row.label) + '</th>' + cells.map(result => '<td><strong>' +
-        esc(result.points) + ' / ' + esc(result.max) + '</strong><ul class="score-checklist">' + result.checks.map(check =>
-          '<li>' + (check.passed ? '通过 · ' : '待改 · ') + esc(check.name) + '</li>').join('') + '</ul></td>').join('') + '</tr>';
-    }).join('') + '</tbody></table>' +
+      return '<tr><th scope="row">' + esc(row.label) + '</th>' + cells.map((result, column) => {
+        const gap = current && column === 0 && result.points < result.max;
+        return '<td><strong' + (gap ? ' class="score-gap"' : '') + '>' +
+          esc(result.points) + ' / ' + esc(result.max) + '</strong>' + (current ? '' : checklist(result)) + '</td>';
+      }).join('') + '</tr>';
+    }).join('') + '</tbody></table>' + breakdown +
     (compareTo ? '<p class="hint">' + esc(compareTo) + '</p>' : '') +
     '<p class="hint">每项通过计 1。评分覆盖标题、五点和类目属性。</p>' +
     '<p class="hint">' + Object.values(scoreSources).map(scoreSource).join(' · ') + '</p>');
 }
 
-function selectionScore() {
+function selectionScore(showChanges = false) {
   const fields = editable() ? selectedRecommendations() : [];
   const after = fields.length ? task.scores?.selections?.[[...fields].sort().join(',')] : null;
+  if (showChanges) return after ? panel('预计改进', '', scoreChanges(task.scores.listing, after, true)) : '';
   return scoreMarkup(after, '采纳所选后 · 预估', after ? '按所选 ' + fields.length + ' 个字段计算，待补资料的建议暂未计入。' :
     editable() && task.proposals.length ? '勾选建议可查看改后预估分。' : '', true);
 }
@@ -347,8 +357,9 @@ function diagMarkup() {
   }
   const scope = task.objective === 'diagnose' ? '仅诊断' : task.scope.map(field => task.fields[field]).join('、');
   return heading('Listing 诊断结果', '查看需要处理的字段，再确认本轮改动。', context(), task.state) +
-    '<div class="diagnostic-overview">' + priorityMarkup() + '<div id="selection-score" aria-live="polite">' + selectionScore() + '</div></div>' +
     recommendationControls() +
+    '<div class="diagnostic-overview"><div class="diagnostic-summary">' + priorityMarkup() +
+    '<div id="selection-changes" aria-live="polite">' + selectionScore(true) + '</div></div><div id="selection-score" aria-live="polite">' + selectionScore() + '</div></div>' +
     (task.benchmark ? '<div class="diagnostic-jumps"><a href="#diagnostic-issues">查看自家问题</a><a href="#diagnostic-benchmark">查看竞品对标</a></div>' : '') +
     '<div id="diagnostic-issues" class="diagnostic-issues">' +
     (!task.issueProgress.length && !task.proposals.length ? panel('当前未发现问题', '根据这次读取的 Listing 和已启用规则检查。', '') : '') +
@@ -545,19 +556,48 @@ function reviewMarkup() {
       editable() && task.proposals.length ? button('模拟原值变化', 'simulate-change', { style: 'ghost', disabled: task.locked }) : '');
 }
 
+const phonePresets = [['iphone14', 'iPhone 14', 390, 844], ['iphone15max', 'iPhone 15 Pro Max', 430, 932], ['pixel7', 'Pixel 7', 412, 915]];
+let selectedPhone = phonePresets[0][0];
+
 function mobileListingPreview(preview) {
   const listing = preview?.listing;
   if (!listing || !preview.fields.length) return '';
   const title = String(listing.item_name ?? '');
   const bullets = Array.isArray(listing.bullet_point) ? listing.bullet_point : [];
+  const [, , width, height] = phonePresets.find(([id]) => id === selectedPhone);
   return '<aside class="mobile-listing" aria-label="手机预览"><header><h3>手机预览</h3><p class="hint">' +
     (preview.passed ? '按本轮将提交的值合并展示' : '当前改稿预览 · 待处理预检问题') + '</p></header>' +
-    '<div class="phone-content"><span class="phone-caption">商品标题 · ' + [...title].length + ' / ' + esc(task.schema.limits.item_name) +
-    ' 字符</span><strong lang="en" class="phone-title">' + esc(title || '标题未填写') +
-    '</strong><div class="phone-bullets"><span class="phone-caption">商品要点</span>' +
-    (bullets.length ? '<ul lang="en">' + bullets.map(line => '<li>' + esc(line) + '</li>').join('') + '</ul>' : '<p class="hint">暂无五点描述</p>') +
-    (listing.material ? '<p class="hint">商品材质 · <span lang="en">' + esc(listing.material) + '</span></p>' : '') +
-    '</div></div><p class="hint">用于检查窄屏阅读顺序与换行。实际展示随设备与页面变化。</p></aside>';
+    '<div class="phone-devices" role="group" aria-label="手机机型">' + phonePresets.map(([id, name]) =>
+      '<button type="button" data-action="phone-device" data-id="' + id + '" aria-pressed="' + (selectedPhone === id) +
+      '" aria-controls="phone-preview">' + name + '</button>').join('') +
+    '</div><p class="hint phone-size" role="status">' + width + ' × ' + height + ' px</p>' +
+    '<div id="phone-preview" class="phone-shell" style="--phone-width:' + width + 'px;--phone-ratio:' + width + '/' + height + '">' +
+    '<div class="phone-content" lang="en" tabindex="0" aria-label="Product detail preview"><div class="phone-address">amazon.com</div>' +
+    '<strong class="phone-title">' + esc(title || 'Title unavailable') +
+    '</strong><div class="phone-bullets"><h4>Product details</h4>' +
+    (listing.color || listing.material ? '<dl>' + (listing.color ? '<dt>Color</dt><dd>' + esc(listing.color) + '</dd>' : '') +
+      (listing.material ? '<dt>Material</dt><dd>' + esc(listing.material) + '</dd>' : '') + '</dl>' : '') +
+    '<h4>About this item</h4>' +
+    (bullets.length ? '<ul>' + bullets.map(line => '<li>' + esc(line) + '</li>').join('') + '</ul>' : '<p>No bullet points</p>') +
+    '</div></div></div><p class="hint">Amazon 美国站移动网页文案预览。实际详情页还受图片、报价、变体和客户端影响。</p></aside>';
+}
+
+function listingFollowUp(op) {
+  const review = task.editorialReview;
+  if (op?.state !== 'RECONCILED' || !op.rows.length || !op.rows.every(row => row.result === 'VERIFIED_MATCH') ||
+      !['内容有改善', '已比较改动'].includes(review?.verdict)) return '';
+  const title = op.rows.some(row => row.field === 'item_name');
+  const details = op.rows.some(row => ['bullet_point', 'material'].includes(row.field));
+  return panel('更新后怎么验证效果', '以本次核验时间为起点，先保存同 ASIN 的改前基线。', '<ol class="listing-follow-up">' +
+    '<li><strong>先看什么</strong><p>在 Business Reports 跟踪 Sessions 和 Unit Session Percentage。' +
+    (title ? '标题改动可在有权限时加看 Search Query Performance 的搜索曝光与点击。' : '') +
+    (details ? '五点或材质改动可结合退货原因和买家反馈，判断选购信息是否够清楚。' : '') + '</p></li>' +
+    '<li><strong>波动怎么判断</strong><p>对比星期结构相同、样本充足的时段。先核对库存、价格、促销、广告和 Featured Offer。流量稳而转化降时，优先检查详情页与实际商品是否一致。</p></li>' +
+    '<li><strong>下一轮怎么做</strong><p>' + (details ? '从买家反复提问的一项规格或用途开始，先补同 SKU 证据。' : '按搜索词表现挑一个待验证的标题表达。') +
+    '符合条件时用 Manage Your Experiments 做 A/B。前后变化只提供线索，当前任务没有经营数据。</p></li></ol>' +
+    (review.followUp ? '<p class="review-follow-up"><strong>复核模型补充</strong> ' + esc(review.followUp) + '</p>' : '') +
+    '<p class="hint"><a href="https://sell.amazon.com/blog/amazon-business-reports" target="_blank" rel="noreferrer">Business Reports</a> · ' +
+    '<a href="https://sell.amazon.com/tools/manage-your-experiments" target="_blank" rel="noreferrer">Manage Your Experiments</a></p>');
 }
 
 function executionMarkup() {
@@ -593,7 +633,7 @@ function executionMarkup() {
     (preview.passed ? '<div class="submit-review">' + preview.fields.map(field => {
       const proposal = task.proposals.find(item => item.field === field);
       return proposal ? '<div><strong>' + esc(task.fields[field]) + '</strong>' +
-        values([['提交前', proposal.before], ['将提交', proposal.value]]) + '</div>' : '';
+        values([['提交前', proposal.before], ['优化后', proposal.value]]) + '</div>' : '';
     }).join('') + '</div>' : '') +
     (preview.gateField && preview.passed ? '<p class="hint">优先发送并核验' + esc(task.fields[preview.gateField]) + '，再处理其他字段。</p>' : '') +
     (preview.issues.length ? '<ul>' + preview.issues.map(issue => '<li>' + esc(issue.label + ' · ' + issue.text) + '</li>').join('') + '</ul>' : '') +
@@ -624,7 +664,7 @@ function executionMarkup() {
       ['未发送', op.rows.filter(row => !row.sent && row.status !== 'REJECTED').length]]) : '') +
     verificationNotice +
     (op?.state === 'RECONCILED' && matchingCount ? alert(matchingCount + ' 个字段已核验匹配',
-      task.state === 'COMPLETED' ? '已核对本轮发送字段的实际值。' : '请查看其他字段的处理结果和下一步。', 'ok') : '') +
+      task.state === 'COMPLETED' ? '已核对本轮发送字段的实际值。' : '请查看其他字段的处理结果和下一步。', 'neutral') : '') +
     (op?.state === 'THROTTLED' ? alert('模拟限流，写入未执行', '至少等待 1 秒后可恢复本次操作，或停止未发出的请求。', 'warn') : '') +
     (op?.state === 'READY_TO_CONTINUE' ? alert('优先修复项已核验', '可以继续发送此前人工确认的剩余字段。', 'ok') : '') +
     (short ? alert('同一 SKU 写锁占用', '另一个任务仍在处理或核验。', 'warn') : '') +
@@ -632,6 +672,7 @@ function executionMarkup() {
     (unsaved ? alert('五点有未保存草稿', '请返回人工确认，先校验并保存草稿，或放弃草稿后继续。', 'warn') : '') +
     (!op ? panel('提交前检查', '', '<div class="preflight-layout"><div>' + checks + operationActions +
       '</div>' + mobileListingPreview(preview) + '</div>') : operationActions) +
+    listingFollowUp(op) +
     (task.editorialReview ? scanDetails('改后内容复核 · ' + esc(task.editorialReview.verdict), '<p class="hint">' +
       esc(task.editorialReview.mode) + '</p>' + (task.editorialReview.run?.reason ? '<p class="hint">' + esc(task.editorialReview.run.reason) + '</p>' : '') +
       '<ul>' + task.editorialReview.reasons.map(reason => '<li>' + esc(reason) + '</li>').join('') + '</ul>', { className: 'panel' }) : '') +
@@ -742,6 +783,17 @@ document.addEventListener('click', event => {
   const target = event.target.closest('button[data-action]');
   if (!target || busy) return;
   const { action, id } = target.dataset;
+  if (action === 'phone-device') {
+    if (id === selectedPhone) return;
+    selectedPhone = id;
+    const [, , width, height] = phonePresets.find(([key]) => key === id);
+    const frame = document.querySelector('#phone-preview');
+    frame.style.setProperty('--phone-width', width + 'px');
+    frame.style.setProperty('--phone-ratio', width + '/' + height);
+    document.querySelector('.phone-size').textContent = width + ' × ' + height + ' px';
+    for (const button of target.parentElement.children) button.setAttribute('aria-pressed', String(button === target));
+    return;
+  }
   if (action === 'bullet-choice' || action === 'bullet-original') {
     const form = target.closest('#bullet-form');
     const proposal = task.proposals.find(p => p.field === 'bullet_point');
@@ -895,6 +947,10 @@ document.addEventListener('click', event => {
     } else {
       const payload = action === 'adopt' ? { fields: selectedRecommendations(), revision: task.revision } : action === 'fact' ? { id: 'F-04', confirmed: id === 'yes' } :
         action === 'submit' ? { revision: task.revision } : {};
+      if (action === 'submit') {
+        target.textContent = '正在提交…';
+        target.disabled = true;
+      }
       await change(action, payload);
       if (action === 'end-wait') {
         workspace.tasks = (await request('/workspace')).tasks;
@@ -1027,6 +1083,7 @@ document.addEventListener('change', event => {
     document.querySelector('#adopt-count').textContent = '已选 ' + selectedRecommendations().length + ' 项建议';
     document.querySelector('[data-action=adopt]').disabled = !canAdopt();
     document.querySelector('#selection-score').innerHTML = selectionScore();
+    document.querySelector('#selection-changes').innerHTML = selectionScore(true);
     return;
   }
   if (control.dataset.confirm) {
@@ -1117,7 +1174,7 @@ setInterval(async () => {
       task = fresh;
       verificationOffline = false;
       rememberTask();
-      if (fresh.state === 'COMPLETED') displayNotice('模拟写入已完成字段核验。', 'ok');
+      if (fresh.state === 'COMPLETED') displayNotice('模拟写入已完成字段核验。', 'neutral');
       render();
     }
   } catch {
