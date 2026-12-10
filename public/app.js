@@ -171,13 +171,13 @@ function createMarkup() {
 }
 
 function severity(issue) {
-  if (issue.rule === 'QUALITY') return { level: 2, name: '可优化', tone: '' };
-  if (issue.rule === 'UNSUPPORTED_CLAIM') return { level: 1, name: '缺证', tone: 'warn' };
-  return { level: 0, name: '提交前必须修复', tone: 'danger' };
+  if (issue.rule === 'QUALITY') return 2;
+  if (issue.rule === 'UNSUPPORTED_CLAIM') return 1;
+  return 0;
 }
 
 function issueCounts(issues) {
-  return [0, 1, 2].map(level => issues.filter(issue => severity(issue).level === level).length);
+  return [0, 1, 2].map(level => issues.filter(issue => severity(issue) === level).length);
 }
 
 function tally(items) {
@@ -195,10 +195,17 @@ function scoreMarkup(after, label, compareTo, current = false) {
     '<div class="score-summary">' + metrics(before, current ? '当前 Listing' : '任务初始快照') + (task.scores.ai && step === 2 ? metrics(task.scores.ai, '原 AI 建议预估') : '') + (after ? metrics(after, label) +
       badge((delta > 0 ? '+' : '') + delta + ' 分', delta > 0 ? 'ok' : delta < 0 ? 'warn' : '') : '') + '</div>' +
     (compareTo ? '<p class="hint">' + esc(compareTo) + '</p>' : '') +
-    '<details><summary>查看评分依据</summary><dl class="score-rubric">' + before.rows.map((row, i) =>
+    (current ? '' : '<details><summary>查看评分依据</summary>') + '<dl class="score-rubric">' + before.rows.map((row, i) =>
       '<div><dt>' + esc(row.label) + '</dt><dd><strong>' + row.points + (after ? ' → ' + after.rows[i].points : '') + ' / ' + row.max +
       '</strong><span>' + esc(after ? after.rows[i].detail : row.detail) + '</span></dd></div>').join('') +
-    '</dl><p class="hint">本演示分按同一套规则计算。无确认依据的声明不计入证据分。此分不预测排名、流量或转化。</p></details>');
+    '</dl><p class="hint">分数衡量内容质量。排名、流量与转化需要线上数据验证。</p>' + (current ? '' : '</details>'));
+}
+
+function selectionScore() {
+  const fields = editable() ? selectedRecommendations() : [];
+  const after = fields.length ? task.scores?.selections?.[[...fields].sort().join(',')] : null;
+  return scoreMarkup(after, '采纳所选后 · 预估', after ? '按所选 ' + fields.length + ' 个字段计算，待补资料的建议暂未计入。' :
+    editable() && task.proposals.length ? '勾选建议可查看改后预估分。' : '', true);
 }
 
 function bulletEditor(proposal) {
@@ -220,17 +227,23 @@ function bulletEditor(proposal) {
 function benchmarkMarkup() {
   const report = task.benchmark;
   if (!report) return '';
-  return panel('竞品对标与可借鉴方向', 'Mock 市场快照 · ' + report.asin + ' · ' + report.title + '。按当前文案覆盖判断。',
+  return panel('竞品对标', 'Mock 市场快照 · ' + report.asin + ' · ' + report.title,
     '<div class="benchmark-list">' + report.opportunities.map(item => {
-      const fact = task.facts.find(f => f.id === item.factId && f.confirmed);
-      const issue = item.field && task.issueProgress.find(issue => issue.field === item.field && issue.state === 'OPEN');
-      return '<article class="issue"><div class="line"><strong>' + esc(item.label) + '</strong>' +
-        badge(fact ? item.covered ? '已覆盖' : '有依据，可补充' : '缺少自家证据', fact ? 'ok' : 'warn') + '</div>' +
+      const fact = item.supported && task.facts.find(f => f.id === item.factId);
+      const issue = referenceIssue(item.field);
+      const canUse = fact && !item.covered && editable() && (issue || task.proposals.some(p => p.field === item.field));
+      return '<article class="benchmark-card"><div class="line"><strong>' + esc(item.label) + '</strong>' +
+        badge(fact ? item.covered ? '当前已覆盖' : '有自家依据' : '缺少依据 · 不可采纳', fact ? 'ok' : 'warn') + '</div>' +
         values([['竞品页面原文', item.observed], ['自家可用表达', fact ? item.own : '自家无相应独立证据']]) +
-        (fact ? '<details><summary>查看自家证据 · ' + esc(fact.id) + '</summary>' + evidenceCard(fact) + '</details>' : '') +
-        (fact && !item.covered && issue && !task.operation ? actions(button('查看' + issue.label + '修复', 'open-issue', { id: issue.id })) : '') + '</article>';
-    }).join('') + '</div>' + (task.objective === 'improve' && !task.operation ?
-      actions(button('生成自家优化建议', 'generate', { style: 'primary' })) : ''));
+        '<div class="benchmark-actions">' + (fact ? '<details><summary>查看自家证据</summary>' + evidenceCard(fact) + '</details>' :
+          '<p class="hint">保留为对标观察。确认自家资料后再写入商品声明。</p>') +
+        (canUse ? button(item.field === 'bullet_point' ? '用于五点改稿' : '审阅标题建议', 'reference-edit', { id: item.factId }) : '') +
+        '</div></article>';
+    }).join('') + '</div>');
+}
+
+function referenceIssue(field) {
+  return task.issueProgress.find(issue => issue.field === field && !['RESOLVED', 'CLEAR', 'PENDING'].includes(issue.state));
 }
 
 function diagMarkup() {
@@ -243,29 +256,30 @@ function diagMarkup() {
       panel('恢复读取', task.audit[0]?.message, button('重试读取', 'reread'));
   }
   const scope = task.objective === 'diagnose' ? '仅诊断' : task.scope.map(field => task.fields[field]).join('、');
-  return heading('Listing 诊断结果', '查看问题和建议，审核后可一次采纳多项。', context(), task.state) +
-    scoreMarkup(task.scores?.draft, '应用当前建议后 · 预估', task.scores?.draft ?
-      '包含当前可用建议。待补资料的字段未计入。' : '当前暂无可用建议。', true) + recommendationControls() +
+  return heading('Listing 诊断结果', '查看需要处理的字段，再确认本轮改动。', context(), task.state) +
+    '<div id="selection-score" aria-live="polite">' + selectionScore() + '</div>' + recommendationControls() +
+    (task.benchmark ? '<div class="diagnostic-jumps"><a href="#diagnostic-issues">查看自家问题</a><a href="#diagnostic-benchmark">查看竞品对标</a></div>' : '') +
+    '<div id="diagnostic-issues" class="diagnostic-issues">' +
     (!task.issueProgress.length && !task.proposals.length ? panel('当前未发现问题', '根据这次读取的 Listing 和已启用规则检查。', '') : '') +
-    ['必须修复', '现有描述缺少依据', '可选优化'].map((label, level) => {
-      const count = task.issueProgress.filter(issue => severity(issue).level === level).length;
+    ['必须修复', '缺少依据', '可选优化'].map((label, level) => {
+      const count = task.issueProgress.filter(issue => severity(issue) === level).length;
       const extra = level === 2 && !task.operation ? task.proposals.filter(p => !task.issueProgress.some(issue => issue.field === p.field &&
         !['RESOLVED', 'CLEAR', 'KEPT'].includes(issue.state))).map(p => '<div class="issue">' + proposalMarkup(p, true) +
         recommendationCheckbox(p.field) + '</div>').join('') : '';
       return count || extra ? panel(label, level === 1 ? 'Listing 已写了这些说法，但目前的自家资料无法证明。可以移除或补资料。' : '',
         (count ? issueBoard(false, level) : '') + extra) : '';
-    }).join('') +
+    }).join('') + '</div>' +
+    (task.benchmark ? '<div id="diagnostic-benchmark">' + benchmarkMarkup() + '</div>' : '') +
     ((task.editorialFindings ?? []).length ? panel('文案诊断补充', task.model, '<ul>' + task.editorialFindings.map(item =>
       '<li><strong>' + esc(task.fields[item.field]) + '</strong> · ' + esc(item.reason) + '。' + esc(item.action) + '</li>').join('') + '</ul>') : '') +
     '<details class="panel"><summary>查看读取信息与类目规则</summary><p>读取时间 ' + date(task.readAt) + '</p><div class="metadata"><div><span>任务范围</span><strong>' +
       esc(scope) + '</strong></div><div><span>Schema</span><code>Mock 投影</code></div></div>' +
       (task.schema.conditional ? '<details><summary>展开条件与枚举规则</summary><p>需要电池时，必须说明是否包含电池。两个字段在 Demo 中的枚举为 true / false。</p></details>' : '') +
       '<a href="' + esc(task.product.schemaSource) + '" target="_blank" rel="noreferrer">Amazon 商品类型规则说明</a></details>' +
-    benchmarkMarkup() +
     '<details class="panel"><summary>查看 Listing 原文</summary>' + Object.entries(task.fields).map(([id, label]) =>
       '<div class="issue"><strong>' + esc(label) + '</strong><div lang="en">' + listingValue(task.listing[id]) + '</div></div>').join('') + '</details>' +
     actions(task.objective === 'diagnose' ? button('复制问题清单', 'copy') :
-      button('查看事实与证据', 'step', { id: '1', style: 'primary' }), button('返回创建任务', 'new', { style: 'ghost' }));
+      button('查看全部商品证据', 'step', { id: '1' }), button('返回创建任务', 'new', { style: 'ghost' }));
 }
 
 function selectedRecommendations() {
@@ -276,8 +290,12 @@ function recommendationControls() {
   if (!editable() || !task.proposals.length) return '';
   const fields = selectedRecommendations();
   return '<div class="adopt-bar"><div><strong id="adopt-count">已选 ' + fields.length + ' 项建议</strong>' +
-    '<p class="hint">取消勾选不想改的字段。采纳后做提交前检查。' + esc(task.model ? ' · ' + (task.model === '本地模拟' ? '本地规则建议' : task.model) : '') + '</p></div>' +
-    button('一键采纳并检查', 'adopt', { style: 'primary', disabled: !fields.length || Boolean(readBulletDraft()) || task.locked && !task.lockOwned }) + '</div>';
+    '<p class="hint">采纳表示确认所选改动。检查通过后，由你发起模拟提交。' + esc(task.model ? ' · ' + (task.model === '本地模拟' ? '本地规则建议' : task.model) : '') + '</p></div>' +
+    button('采纳所选并检查', 'adopt', { style: 'primary', disabled: !canAdopt(fields) }) + '</div>';
+}
+
+function canAdopt(fields = selectedRecommendations()) {
+  return fields.length > 0 && !(fields.includes('bullet_point') && readBulletDraft()) && !(task.locked && !task.lockOwned);
 }
 
 function recommendationCheckbox(field) {
@@ -289,8 +307,8 @@ const problemLabels = { OPEN: '待处理', PENDING: '待核验', RESOLVED: '已�
   KEPT: '保留原值', NEEDS_EVIDENCE: '待补证', REVIEW: '需重审', CONFIRMED: '已确认 · 待提交', PROPOSED: '待确认', NOT_SENT: '未发送' };
 
 function issueBoard(result = false, level = null) {
-  const issues = task.issueProgress.filter(issue => level === null || severity(issue).level === level).sort((a, b) => Number(['RESOLVED', 'CLEAR', 'KEPT'].includes(a.state)) -
-    Number(['RESOLVED', 'CLEAR', 'KEPT'].includes(b.state)) || severity(a).level - severity(b).level);
+  const issues = task.issueProgress.filter(issue => level === null || severity(issue) === level).sort((a, b) => Number(['RESOLVED', 'CLEAR', 'KEPT'].includes(a.state)) -
+    Number(['RESOLVED', 'CLEAR', 'KEPT'].includes(b.state)) || severity(a) - severity(b));
   if (!issues.length) return '<p class="empty">当前快照未发现演示规则中的问题。</p>';
   return '<div class="issue-list">' + issues.map(issue => {
     const active = !result && activeIssue === issue.id;
@@ -305,18 +323,20 @@ function issueBoard(result = false, level = null) {
       (canChange && supported && !['RESOLVED', 'CLEAR'].includes(issue.state) ? button(active ? '收起处理' :
         issue.choice ? '继续处理' : issue.field === 'material' && issue.state === 'NEEDS_EVIDENCE' ? '补供应商面料单' : recommendation ? '查看证据或编辑' :
           issue.state === 'REVIEW' ? '回到问题重审' : '处理' + issue.label, result ? 'show-issue' : 'open-issue',
-      { id: issue.id, style: priority.level === 0 && !active ? 'primary' : 'secondary' }) : '');
+      { id: issue.id, style: priority === 0 && !active ? 'primary' : 'secondary' }) : '');
     const explanation = issue.rule === 'REQUIRED' ? issue.field === 'material' ?
       '该类目要求填写商品材质。核对供应商面料单并补齐后，才能继续提交其他修改。' :
       '该类目要求填写「' + issue.label + '」。补齐后才能继续提交其他修改。' : issue.text;
     return '<article class="issue problem-card' + (active ? ' problem-active' : '') + '"><div class="issue-action"><div><div class="badges">' +
-      '<strong>' + esc(issue.label) + '</strong>' + badge(priority.name, priority.tone) +
+      '<strong>' + esc(issue.label) + '</strong>' +
+      (result ? badge(['必须修复', '缺少依据', '可选优化'][priority], ['danger', 'warn', ''][priority]) : '') +
       badge(problemLabels[issue.state], done ? 'ok' : issue.state === 'OPEN' ? '' : 'warn') + '</div><p>' +
       esc(done ? issue.text : explanation) + '</p>' +
       (issue.choice ? '<p class="hint">处理备注 · ' + esc(issue.choice.reason) + '</p>' : '') +
       (result && issue.row?.reason ? '<p class="hint">' + esc(issue.row.reason) + '</p>' : '') +
       (!supported && !done ? '<p class="hint">该属性请到店铺后台核对，当前 Demo 列出问题供复核。</p>' : '') + '</div>' + move + '</div>' +
-      (recommendation && !active ? '<div class="inline-recommendation">' + values([['当前值', proposal.before], ['建议改为', proposal.value]]) + '</div>' : '') +
+      (recommendation && !active ? '<div class="inline-recommendation">' + values([['当前值', proposal.before], ['建议改为', proposal.value]]) +
+        proposalEvidence(proposal) + '</div>' : '') +
       (recommendation ? recommendationCheckbox(issue.field) : '') +
       (active && canChange && supported && !['RESOLVED', 'CLEAR'].includes(issue.state) ? issueEditor(issue) : '') + '</article>';
   }).join('') + '</div>';
@@ -387,15 +407,18 @@ function proposalMarkup(p, inline = false) {
     bullet_point: /waterproof/i.test(p.before?.join?.(' ') ?? '') ? '移除缺少证据的防水声明，保留可核对的商品信息。' : '突出有证据的规格、特点与用途。' };
   return '<article class="' + (inline ? 'issue inline-proposal' : 'panel') + '"><div class="panel-header"><div><h2 tabindex="-1"' +
     attr('data-review-field', p.field) + '>' + esc(task.fields[p.field]) + '</h2><p>' + esc(description[p.field]) + '</p></div>' +
-    '<div class="badges">' + badge('依据充分 · ' + p.factIds.length + ' 条事实', 'ok') +
-    badge(task.confirmations[p.field] ? '已人工确认' : '待人工确认', task.confirmations[p.field] ? 'ok' : '') + '</div></div>' +
+    '<div class="badges">' + badge(task.confirmations[p.field] ? '已人工确认' : '待人工确认', task.confirmations[p.field] ? 'ok' : '') + '</div></div>' +
     values([['当前 Listing', p.before], ['补全建议', p.value]]) +
-    '<details><summary>追溯 ' + p.factIds.length + ' 条证据</summary>' +
-    p.factIds.map(id => task.facts.find(fact => fact.id === id)).map(fact => '<div><strong>' + esc(fact.name) +
-      '</strong>' + evidenceCard(fact) + '</div>').join('') + '</details>' +
+    proposalEvidence(p) +
     (p.field === 'bullet_point' && editable() ? bulletEditor(p) : '') +
     '<label class="confirm"><input type="checkbox"' + attr('data-confirm', p.field) +
     (task.confirmations[p.field] ? ' checked' : '') + (!editable() ? ' disabled' : '') + '> 确认此字段改动</label></article>';
+}
+
+function proposalEvidence(proposal) {
+  return '<details class="proposal-evidence"><summary>' + proposal.factIds.length + ' 条已确认事实支持 · 查看原文</summary>' +
+    proposal.factIds.map(id => task.facts.find(fact => fact.id === id)).filter(Boolean).map(fact =>
+      '<div><strong>' + esc(fact.name) + '</strong>' + evidenceCard(fact) + '</div>').join('') + '</details>';
 }
 
 function reviewMarkup() {
@@ -427,7 +450,7 @@ function executionMarkup() {
   const unselected = op ? task.proposals.filter(proposal => !op.rows.some(row => row.field === proposal.field)) : [];
   let operationActions = '';
   if (!op) operationActions = actions(button('模拟提交已确认字段', 'submit', { style: 'primary', disabled: !preview?.passed || short || task.writePaused || unsaved }),
-    button('返回人工确认', 'step', { id: '2', style: 'ghost' }));
+    button('返回诊断与建议', 'step', { id: '0', style: 'ghost' }));
   if (op?.state === 'THROTTLED') operationActions = actions(button('继续限流后的原操作', 'throttle-resume', { style: 'primary', disabled: task.writePaused }),
     button('停止未发送操作', 'throttle-stop'));
   if (op?.state === 'READY_TO_CONTINUE') operationActions = actions(button('继续提交已确认字段', 'continue-submit', { style: 'primary', disabled: task.writePaused }),
@@ -445,6 +468,11 @@ function executionMarkup() {
   const checks = !preview ? '<p class="empty">预检会重读原值，并校验已确认字段及候选补丁。</p>' :
     '<p>' + (preview.passed ? badge('Mock 预检通过', 'ok') : badge('暂不能提交 · 请处理下列问题', 'danger')) +
     ' <span class="muted">计划执行 ' + preview.fields.length + ' 个字段</span></p>' +
+    (preview.passed ? '<div class="submit-review">' + preview.fields.map(field => {
+      const proposal = task.proposals.find(item => item.field === field);
+      return proposal ? '<div><strong>' + esc(task.fields[field]) + '</strong>' +
+        values([['提交前', proposal.before], ['将提交', proposal.value]]) + '</div>' : '';
+    }).join('') + '</div>' : '') +
     (preview.gateField && preview.passed ? '<p class="hint">优先发送并核验' + esc(task.fields[preview.gateField]) + '，再处理其他字段。</p>' : '') +
     (preview.issues.length ? '<ul>' + preview.issues.map(issue => '<li>' + esc(issue.label + ' · ' + issue.text) + '</li>').join('') + '</ul>' : '') +
     (preview.conflicts.length ? '<p class="hint">相关字段确认已撤销，请返回审阅差异。</p>' : '');
@@ -471,12 +499,15 @@ function executionMarkup() {
     (task.writePaused ? alert('Mock 写入已暂停', '可以继续预检和只读核验。恢复后可提交。', 'warn') : '') +
     (unsaved ? alert('五点有未保存草稿', '请返回人工确认，先校验并保存草稿，或放弃草稿后继续。', 'warn') : '') +
     (!op ? panel('提交前检查', 'Mock VALIDATION_PREVIEW 与原值比对。', checks) : '') +
-    (task.editorialReview ? panel('改后内容复核', task.editorialReview.mode, '<strong>' + esc(task.editorialReview.verdict) + '</strong><ul>' +
-      task.editorialReview.reasons.map(reason => '<li>' + esc(reason) + '</li>').join('') + '</ul>') : '') +
-    operationActions + (op ? panel('问题处理结果', '逐条查看已解决的问题和下一步。', issueBoard(true)) : '') + results + (unselected.length ? panel('本轮未提交', '这些建议未进入本轮有效提交集合。',
+    operationActions +
+    (task.editorialReview ? '<details class="panel"><summary>改后内容复核 · ' + esc(task.editorialReview.verdict) + '</summary><p class="hint">' +
+      esc(task.editorialReview.mode) + '</p><ul>' + task.editorialReview.reasons.map(reason => '<li>' + esc(reason) + '</li>').join('') + '</ul></details>' : '') +
+    scoreMarkup(task.scores?.current || (!op ? task.scores?.confirmed : null), task.scores?.current ?
+      operationFinished() ? '最新 Mock 回读' : '回读快照 · 待最终核验' : '已确认字段预估',
+      task.scores?.current && !operationFinished() ? '回读快照已评分，字段是否生效以核验状态为准。' : '') +
+    results + (op ? '<details class="panel"><summary>查看问题处理结果</summary>' + issueBoard(true) + '</details>' : '') +
+    (unselected.length ? panel('本轮未提交', '这些建议未进入本轮有效提交集合。',
       '<ul>' + unselected.map(proposal => '<li>' + esc(task.fields[proposal.field]) + '</li>').join('') + '</ul>') : '') +
-    scoreMarkup(task.scores?.current || (!op ? task.scores?.confirmed : null), task.scores?.current ? '最新 Mock 回读' : '已确认字段预估',
-      task.scores?.current && !operationFinished() ? '当前分数根据已观测快照计算，字段是否最终生效请看核验状态。' : '') +
     panel('审计记录', '', sessionTiming() + trace());
 }
 
@@ -573,6 +604,52 @@ document.addEventListener('click', event => {
     saveBulletDraft(null);
     render();
     document.querySelector('.bullet-editor > summary')?.focus();
+    return;
+  }
+  if (action === 'reference-edit') {
+    const reference = task.benchmark?.opportunities.find(item => item.factId === id && item.supported);
+    if (!reference || !editable()) return;
+    let opened = false;
+    transact(async () => {
+      const field = reference.field;
+      const issue = referenceIssue(field);
+      let proposal = task.proposals.find(item => item.field === field);
+      if (issue && (!task.scope.includes(field) || issue.choice)) await change('begin-repair', { issueId: issue.id });
+      if (!proposal) {
+        await change('generate', { field });
+        proposal = task.proposals.find(item => item.field === field);
+      }
+      step = 0;
+      activeIssue = issue?.id ?? '';
+      editUrl(true);
+      if (!proposal) {
+        displayNotice('暂无可用改稿。请核对该字段的资料或当前值。', 'warn');
+        return;
+      }
+      omittedRecommendations.get(task.id)?.delete(field);
+      if (field === 'bullet_point') {
+        const option = task.bulletOptions.find(item => item.factId === id && item.value === reference.own);
+        if (!option) {
+          displayNotice('该表达需要重新核对商品证据。', 'warn');
+          return;
+        }
+        const draft = readBulletDraft();
+        const current = proposal.value.join('\n');
+        const lines = (draft?.value ?? current).split('\n');
+        const included = lines.some(line => line.trim() === option.value);
+        if (!included) saveBulletDraft({ id: task.id, base: draft?.base ?? current, value: [option.value, ...lines].join('\n') });
+        displayNotice(included ? '有据表达已在五点中。可调整顺序后保存。' : '已带入自家有据表达，请检查五点并保存。', 'ok');
+      }
+      opened = true;
+    }).then(() => {
+      if (!opened) return;
+      const editor = document.querySelector('.bullet-editor');
+      if (reference.field === 'bullet_point' && editor) {
+        editor.open = true;
+        updateBulletDraft(editor.querySelector('form'), false);
+        editor.querySelector('textarea').focus();
+      } else document.querySelector('[data-review-field="' + CSS.escape(reference.field) + '"]')?.focus();
+    });
     return;
   }
   if (action === 'open-issue' || action === 'show-issue') {
@@ -722,7 +799,7 @@ function updateBulletDraft(form, persist = true) {
   const preview = document.querySelector('[data-action="preview"]');
   if (preview) preview.disabled = dirty || !Object.keys(task.confirmations).length || (task.locked && !task.lockOwned);
   const adopt = document.querySelector('[data-action="adopt"]');
-  if (adopt) adopt.disabled = dirty || !selectedRecommendations().length || task.locked && !task.lockOwned;
+  if (adopt) adopt.disabled = !canAdopt();
 }
 
 document.addEventListener('input', event => {
@@ -737,7 +814,8 @@ document.addEventListener('change', event => {
     else omitted.add(control.value);
     omittedRecommendations.set(task.id, omitted);
     document.querySelector('#adopt-count').textContent = '已选 ' + selectedRecommendations().length + ' 项建议';
-    document.querySelector('[data-action=adopt]').disabled = !selectedRecommendations().length || Boolean(readBulletDraft()) || task.locked && !task.lockOwned;
+    document.querySelector('[data-action=adopt]').disabled = !canAdopt();
+    document.querySelector('#selection-score').innerHTML = selectionScore();
     return;
   }
   if (control.dataset.confirm) {

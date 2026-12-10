@@ -547,8 +547,9 @@ function benchmark(task) {
     { label: '用具体设计说明商品特点', observed: reference.bullets[0], own: item.feature, factId: 'F-03', field: 'bullet_point' },
     { label: '说明适用场景', observed: reference.bullets[1], own: item.use, factId: 'F-06', field: 'bullet_point' },
     { label: '性能或认证需独立证明', observed: reference.bullets[2], own: null },
-  ].map(opportunity => ({ ...opportunity, covered: Boolean(opportunity.field && String(task.listing[opportunity.field]).toLowerCase()
-    .includes(opportunity.own.toLowerCase())) })) };
+  ].map(opportunity => ({ ...opportunity, supported: Boolean(confirmedFact(task, opportunity.factId)),
+    covered: Boolean(opportunity.field && String(task.listing[opportunity.field]).toLowerCase()
+      .includes(opportunity.own.toLowerCase())) })) };
 }
 
 function checkSubmission(workspace, task) {
@@ -908,10 +909,15 @@ export function present(workspace, task) {
   const before = task.initialListing ?? task.listing;
   const selected = task.proposals.filter(p => task.confirmations[p.field]?.revision === task.revision && grounded(task, p));
   const pending = task.proposals.filter(p => grounded(task, p));
+  // The Demo supports three editable fields. Score their subsets once for instant selection feedback.
+  const selections = pending.reduce((subsets, proposal) =>
+    [...subsets, ...subsets.map(subset => [...subset, proposal])], [[]]);
   const manual = pending.some(p => p.id === 'bullets-manual');
   const scores = task.readAt && task.bound ? {
     before: scoreListing(task, before),
     listing: scoreListing(task, task.listing),
+    selections: Object.fromEntries(selections.map(subset => [subset.map(p => p.field).sort().join(','),
+      scoreListing(task, composed(task.listing, subset))])),
     draft: pending.length ? scoreListing(task, composed(task.listing, pending)) : null,
     ai: manual && grounded(task, task.originalBullets) ? scoreListing(task,
       composed(task.listing, [...pending.filter(p => p.field !== 'bullet_point'), task.originalBullets])) : null,

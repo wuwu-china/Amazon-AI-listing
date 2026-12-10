@@ -29,6 +29,28 @@
 .score-rubric dd span{color:var(--muted)}
 .benchmark-list{display:grid;gap:10px}
 .benchmark-list .line{flex-wrap:wrap}
+.benchmark-card{padding:12px;border:1px solid var(--line);border-radius:9px}
+.benchmark-actions,.diagnostic-jumps{display:flex;align-items:start;gap:8px 16px;flex-wrap:wrap}
+.benchmark-actions button{margin-left:auto}
+.diagnostic-jumps{font-size:13px}
+.diagnostic-issues{display:grid;gap:14px}
+.diagnostic-issues:empty{display:none}
+.diagnostic-issues,.benchmark-card,#diagnostic-benchmark{scroll-margin-top:16px}
+#selection-score .panel{padding:14px 18px}
+#selection-score .panel-header{margin-bottom:9px}
+#selection-score .score-summary{gap:8px;margin-bottom:6px}
+#selection-score .score-total{flex:1 1 128px;max-width:208px;padding:8px 12px}
+#selection-score .score-rubric{margin:6px 0 0}
+#selection-score .score-rubric>div{padding:5px 0}
+.proposal-evidence{margin:6px 0 8px}
+.submit-review{margin-top:10px}
+.submit-review>div+div{margin-top:12px}
+@media(max-width:600px){
+  #selection-score .panel{padding:12px}
+  #selection-score .score-total{padding:6px 8px}
+  #selection-score .score-rubric>div{grid-template-columns:minmax(0,1fr);gap:0}
+  #selection-score .score-rubric dd{gap:0 8px}
+}
 .bullet-editor form{margin:10px 0 4px;padding:12px;background:var(--field-alt);border:1px solid var(--line);border-radius:8px}
 .bullet-editor textarea{resize:vertical}
 .tool-row{margin-top:10px}

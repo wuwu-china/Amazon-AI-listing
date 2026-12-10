@@ -367,8 +367,12 @@ test('演示评分按同口径比较原值、待审提案、确认范围和实�
   prepare(context);
   const initial = present(workspace, task).scores;
   assert.ok(initial.draft.total > initial.before.total);
+  assert.deepEqual(initial.selections[''], initial.listing);
+  assert.deepEqual(initial.selections['bullet_point,item_name,material'], initial.draft);
   act('confirm', { field: 'bullet_point', revision: task.revision, confirmed: false });
-  assert.ok(present(workspace, task).scores.confirmed.total < initial.draft.total);
+  const confirmed = present(workspace, task).scores.confirmed;
+  assert.deepEqual(initial.selections['item_name,material'], confirmed);
+  assert.ok(confirmed.total < initial.draft.total);
   act('confirm', { field: 'bullet_point', revision: task.revision, confirmed: true });
   act('preview');
   act('submit', { revision: task.revision });
